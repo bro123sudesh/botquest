@@ -144,7 +144,7 @@ test('decoys return your own fake data for caught bots', async (t) => {
 });
 
 test('export jobs take time and cannot be forged', async (t) => {
-  const { get } = await start(t, { jobSeconds: 1, secret: 'a-secret-for-this-test' });
+  const { get } = await start(t, { jobSeconds: 2, secret: 'a-secret-for-this-test' });
   await get('/.env');
   const { createKeys } = require('../src/keys');
   const key = createKeys('a-secret-for-this-test').issue('00000000', 2);
@@ -152,7 +152,7 @@ test('export jobs take time and cannot be forged', async (t) => {
   const { job } = await (await get('/internal/jobs/new', as)).json();
   assert.equal((await (await get(job, as)).json()).state, 'running');
   assert.equal((await get('/internal/jobs/1-aaaaaaaaaaaaaaaaaaaaaaaa', as)).status, 404);
-  await new Promise((ok) => setTimeout(ok, 2000));
+  await new Promise((ok) => setTimeout(ok, 2100));
   assert.equal((await (await get(job, as)).json()).state, 'done');
 });
 
@@ -215,7 +215,9 @@ test('log mode leaves every response unchanged', async (t) => {
 });
 
 test('random garbage never crashes the server or causes a 5xx', async (t) => {
-  const { port, isReal, guard } = await start(t);
+  const internal = [];
+  const { port, isReal, guard } = await start(t, { onError: (e) => internal.push(e.stack) });
+  const dropped = {};
   const pieces = ['/.env', '%', '%00', '%2e', '..', '\\', '?', '&', '=', '//', 'x'.repeat(3000), 'itk_', 'a'.repeat(44),
     '/internal/', 'jobs/', 'logs/', 'backup/', 'page=-1', 'page=1e99', 'page=NaN', '__proto__', 'constructor', '[', '%F0%9F%98%80'];
   let seed = 7;
@@ -227,7 +229,7 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
       port, agent, path, method: ['GET', 'HEAD', 'POST', 'OPTIONS', 'DELETE'][pick(5)],
       headers: { 'x-api-key': pieces[pick(pieces.length)], 'x-forwarded-for': pieces[pick(pieces.length)].slice(0, 50) },
     }, (res) => { res.resume(); res.on('end', () => ok(res.statusCode)); });
-    req.on('error', () => ok(0));
+    req.on('error', (e) => { dropped[e.message] = (dropped[e.message] || 0) + 1; ok(0); });
     req.end();
   });
   for (let i = 0; i < 100; i++) {
@@ -235,7 +237,9 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
   }
   agent.destroy();
   assert.equal(await isReal({ ip: '203.0.113.77' }), true);
-  assert.ok(guard.stats().requests > 1000);
+  assert.deepEqual(internal, []);
+  assert.deepEqual(dropped, {});
+  assert.equal(guard.stats().requests, 2001);
 });
 
 test('bots that hang up early free their delay slot', async (t) => {
