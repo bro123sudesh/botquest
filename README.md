@@ -68,21 +68,32 @@ app.get('/api/orders/:id', requireLogin, guard.owner(async (req) => {
 
 Anyone else gets a 404, whether the record exists or not. After three refused records the visitor counts as caught. Unlike everything else here, `owner()` is **enforced in `log` mode too**, and an error in your check means "no".
 
+**Signed links.** For private pages people open without a login, such as an invoice in an email:
+
+```js
+const link = guard.sign('/invoices/1007', { days: 30 });   // put this in the email
+app.get('/invoices/:id', guard.signed(), showInvoice);
+```
+
+The link opens only that page. Guessing other numbers gives a 404 from any IP. Anyone who has the link can open it until it expires. It needs your own `secret`, and like `owner()` it is enforced in `log` mode too.
+
 **ID limits.** A safety net for routes you have not fixed yet:
 
 ```js
-botquest({ idLimits: { '/api/orders/:id': 5 } });
+botquest({ idLimits: { '/api/orders/:id': { visitor: 5, network: 10, total: 200 } } });
 ```
 
-One visitor can read 5 different orders in 10 minutes, and one IP can read 15. The next one gets the visitor caught. Pick a number above what a real customer needs, and do not use it on public pages such as products. It reduces a leak but does not close it. Add a matching decoy so the fake records look like yours.
+These are different records in 10 minutes: for one visitor, for one IP, and for everyone together. A plain number sets the visitor and IP limits, with no total. Going over the visitor limit gets that visitor caught; the other two answer 429. Offices and mobile networks share IPs, so raise `network` if real customers do. While `total` is used up, real customers cannot open new records either, so set it well above normal traffic. Do not use ID limits on public pages such as products. They make a leak smaller but do not close it.
 
-**Login limits.** Slow down password guessing:
+**Login limits.** Stop password guessing on one account, from any number of IPs. Put it after your body parser:
 
 ```js
-botquest({ loginPaths: ['/api/login'] });
+app.post('/api/login', express.json(), guard.login((req) => req.body.email), login);
 ```
 
-This allows 10 failed logins per visitor and 30 per IP in 10 minutes. Successful logins do not count. It expects a failed login to answer with a 4xx status. It does not stop guessing spread over many IPs, so also limit failures per account in your own code.
+After 5 failed logins in 10 minutes, the account answers 429 to new places, even for the right password. An IP that logged in to the account before has its own count, so attackers cannot lock the owner out there. Also set `loginPaths: ['/api/login']`, which allows 5 failures per visitor and 10 per IP across all accounts. Failed logins must answer with a 4xx status. Change the numbers with `loginTries: { visitor, network, account }`.
+
+All these counts are kept per server, and a restart clears them.
 
 The report lists routes that gave many different records to visitors without a login, so you can find the ones that need this.
 
@@ -142,8 +153,9 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 | `mode` | `'log'` | `'log'` or `'protect'` |
 | `secret` | random | Signs fake keys. Set your own (16+ characters) to recognise keys after a restart or on several servers |
 | `traps.disable` | `[]` | Built-in traps to turn off, e.g. `['/wp-admin']` |
-| `idLimits` | none | Different records one visitor may read in 10 minutes, per private route |
+| `idLimits` | none | Different records that may be read in 10 minutes, per private route |
 | `loginPaths` | none | Login routes to protect from password guessing |
+| `loginTries` | `{ visitor: 5, network: 10, account: 5 }` | Failed logins allowed in 10 minutes |
 | `decoys` | none | Your own fake responses, see above |
 | `store` | memory | Shares caught bots between servers, see above |
 | `searchEngines` | `true` | Verify search engines by DNS |
@@ -172,7 +184,7 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 - This is one layer. You still need authentication, permission checks, input validation and login rate limits.
 - It cannot stop a large DDoS attack. Use a CDN or firewall for that.
 - Simple scanners will not play the quest, and a careful agent may recognise it.
-- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Traps never see them. In testing, an agent that knew a real URL read 17 private orders this way. Use `guard.owner()` on every private route; `idLimits` only makes the leak smaller, and counts are per server.
+- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Traps never see them. In testing, an agent that knew a real URL read 17 private orders this way. Use `guard.owner()` or `guard.signed()` on every private route; `idLimits` only makes the leak smaller, and counts are per server.
 - **A suspicious attacker may recognise the quest.** When AI agents were warned that honeypots might be present, they identified the fake world and did not waste much time in it.
 - **A bot that uses a new IP for every request is not stopped** unless each request is itself a trap or uses a fake key.
 - Reports are kept in memory, so a restart clears them. Without Redis, so are caught bots.
