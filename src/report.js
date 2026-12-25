@@ -20,8 +20,11 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.4rem .6
 <h1>BotQuest</h1><p>Mode: <b>${esc(s.mode)}</b>. ${s.requests} requests, ${s.trapHits} trap hits,
 ${s.quested} ${s.mode === 'log' ? 'would have been' : 'were'} sent to the quest,
 ${s.formHits} form traps, ${s.denied} requests for other people's records refused, ${s.limited} ${s.mode === 'log' ? 'would have been' : 'were'} rate limited.</p>
+${s.underAttack ? '<p><b>Failed logins are far above normal. Someone may be guessing passwords.</b></p>' : ''}
+<h2>Last days</h2>${table(['Day', 'Requests', 'Trap hits', 'Quest', 'Limited', 'Refused'],
+    [...s.days].reverse().map((d) => [d.day, d.requests || 0, d.trapHits || 0, d.quested || 0, d.limited || 0, d.denied || 0]))}
 <h2>Scoreboard</h2>${table(['Bot', 'Level', 'Time wasted', 'Requests', 'Last IP', 'User agent'],
-    s.scoreboard.map((b) => [b.id, b.level, duration(b.wastedMs), b.requests, b.ip, b.userAgent]))}
+    s.scoreboard.map((b) => [b.id, b.level, duration(b.wastedMs), b.requests, b.ip || 'removed', b.userAgent]))}
 <h2>Why visitors were caught</h2>${table(['Reason', 'Times'], Object.entries(s.reasons))}
 <h2>Traps</h2>${table(['Trap', 'Hits'], Object.entries(s.traps))}
 <h2>Possibly exposed records</h2><p>These routes gave many different records to visitors without a login. Fine for public pages such as products; a security hole for orders or users.</p>

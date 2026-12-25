@@ -8,6 +8,11 @@ const { createReport } = require('./report');
 const { createCrawlerCheck } = require('./crawlers');
 const { buildIdRules, idTemplate } = require('./ids');
 const { redisStore, safeStore } = require('./store');
+const { turnstile, page: checkPage, readForm, localPath, CHECK_PATH } = require('./challenge');
+const { webhook, createAlerts } = require('./alerts');
+const { fileHistory, prune, restore } = require('./history');
+const { audit } = require('./audit');
+const { mark } = require('./marks');
 
 const MINUTE = 60_000;
 const SUSPICIOUS = 50; // weak score at which rate limiting starts
@@ -21,6 +26,7 @@ const ID_WINDOW = 10 * MINUTE;
 const MAX_DENIED = 3; // other people's records requested before the visitor is caught
 const EXPOSED = 5; // different records served without a login before the report warns
 const DAY = 1440 * MINUTE;
+const HOME_DAYS = 30; // how long a place that logged in before stays known
 const BAD_NETWORK = 3; // caught identities on one IP before the whole IP is limited
 const STORE_CHECK = 5000; // how often a visitor is looked up in the shared store
 
@@ -71,7 +77,15 @@ function botquest(options = {}) {
     idLimits,
     loginPaths = [],
     loginTries: { visitor: visitorTries = 5, network: networkTries = 10, account: accountTries = 5 } = {},
+    sprayLimit = 100,
     store: rawStore,
+    challenge,
+    passMinutes = 60,
+    alerts,
+    alertMinutes = 5,
+    history,
+    keepDays = 30,
+    ipDays = 7,
     searchEngines = true,
     resolver,
     allow = () => false,
@@ -100,6 +114,10 @@ function botquest(options = {}) {
   if (!/^[\w-]+$/.test(formField)) throw new Error('botquest: formField must be a simple name');
   if (rawStore && !options.secret) throw new Error('botquest: a store needs the same secret on every server');
 
+  if (challenge && !(challenge.html && challenge.field && challenge.source && typeof challenge.verify === 'function')) {
+    throw new Error('botquest: challenge must be turnstile({ siteKey, secretKey })');
+  }
+
   const traps = buildTraps(trapOptions);
   const idRule = buildIdRules(idLimits);
   const logins = new Set(loginPaths.map(normalize));
@@ -119,11 +137,43 @@ function botquest(options = {}) {
   const exposed = new Recent(200);
   const accounts = new Recent(maxVisitors);
   const homes = new Recent(maxVisitors);
+  const days = new Map();
+  const spray = { until: 0, tries: 0, triesAt: 0 };
+  const alert = alerts ? createAlerts(alerts, { minutes: alertMinutes, mode, onError }) : () => {};
   let delayed = 0;
+  let changed = false;
+
+  function tally(name) {
+    totals[name] += 1;
+    const day = new Date().toISOString().slice(0, 10);
+    if (!days.has(day)) days.set(day, {});
+    const counts = days.get(day);
+    counts[name] = (counts[name] || 0) + 1;
+    changed = true;
+  }
 
   function emit(event) {
+    try { alert(event); } catch (err) { onError(err); }
     try { onEvent(event); } catch (err) { onError(err); }
   }
+
+  const forget = () => prune({ bots, days }, { keepDays, ipDays });
+  async function flush() {
+    forget();
+    if (!history || !changed) return;
+    changed = false;
+    try {
+      await history.save({ version: 1, totals, reasons, traps: trapCounts, days: [...days], bots: [...bots] });
+    } catch (err) {
+      changed = true;
+      onError(err);
+    }
+  }
+  if (history) {
+    try { restore(history.load(), { totals, reasons, traps: trapCounts, bots, days }); } catch (err) { onError(err); }
+    forget();
+  }
+  setInterval(flush, MINUTE).unref();
 
   const newCounter = () => ({ windowAt: Date.now(), count: 0 });
   function count(counter, now, weight) {
@@ -149,6 +199,25 @@ function botquest(options = {}) {
       onSuccess();
     });
     return true;
+  }
+
+  /** Failed logins on the whole site. Too many at once means someone is trying passwords on many accounts. */
+  async function loginFailed() {
+    const now = Date.now();
+    if (now - spray.triesAt > ID_WINDOW) { spray.tries = 0; spray.triesAt = now; }
+    spray.tries += 1;
+    const over = (store && await store.spent('failed-logins', sprayLimit, ID_WINDOW / 1000)) || spray.tries > sprayLimit;
+    if (!over) return;
+    const isNew = spray.until <= now;
+    spray.until = now + ID_WINDOW;
+    if (isNew) emit({ type: 'spray', mode });
+  }
+
+  /** A visitor who passed the human check carries a signed cookie, tied to its own IP and browser. */
+  const passTag = (id, until) => keys.tag('pass', `${until}|${id}`);
+  function hasPass(req, id, now) {
+    const [, until, tag] = /(?:^|;\s*)bq_pass=(\d+)\.([0-9a-f]+)/.exec(req.headers.cookie || '') || [];
+    return Boolean(until) && Number(until) > now && tag === passTag(id, until);
   }
 
   /** Remembers which ids were read. Returns false when a new id would go over the limit. */
@@ -199,16 +268,18 @@ function botquest(options = {}) {
     }
   }
 
-  function send(req, res, reply) {
-    const finish = () => {
-      if (res.destroyed || res.headersSent) return;
-      res.statusCode = reply.status;
-      res.setHeader('Content-Type', `${reply.type}; charset=utf-8`);
-      res.setHeader('Cache-Control', 'no-store');
-      for (const [name, value] of Object.entries(reply.headers || {})) res.setHeader(name, value);
-      res.setHeader('Content-Length', Buffer.byteLength(reply.body));
-      res.end(req.method === 'HEAD' ? undefined : reply.body);
-    };
+  function reply(req, res, answer) {
+    if (res.destroyed || res.headersSent) return;
+    res.statusCode = answer.status;
+    res.setHeader('Content-Type', `${answer.type}; charset=utf-8`);
+    res.setHeader('Cache-Control', 'no-store');
+    for (const [name, value] of Object.entries(answer.headers || {})) res.setHeader(name, value);
+    res.setHeader('Content-Length', Buffer.byteLength(answer.body));
+    res.end(req.method === 'HEAD' ? undefined : answer.body);
+  }
+
+  function send(req, res, answer) {
+    const finish = () => reply(req, res, answer);
     // Only a limited number of slow replies, so the quest cannot tie up the server.
     if (delayMs <= 0 || delayed >= maxDelayed) return finish();
     delayed += 1;
@@ -227,14 +298,14 @@ function botquest(options = {}) {
     return matchTrap(traps, path);
   }
 
-  /** Records the request and decides: undefined (pass), "limit" or a quest reply. */
-  function inspect(req, res, id, crawlerIs) {
+  /** Records the request and decides: undefined (pass), "limit", "check", "verify" or a quest reply. */
+  function inspect(req, res, id, { engine: crawlerIs, tooManyIds, sharedIdsUsed, tooManyLogins: loginsUsed }) {
     if (crawlerIs === true) return undefined;
     const now = Date.now();
     const url = req.originalUrl || req.url;
     const [path, search = ''] = url.split(/\?(.*)/s);
     const clean = normalize(path);
-    totals.requests += 1;
+    tally('requests');
 
     const visitor = visitorFor(id);
     const origin = networkFor(clientIp(req));
@@ -247,7 +318,7 @@ function botquest(options = {}) {
     const trap = findTrap(clean, id);
     const fakeKey = keys.find(`${req.headers['x-api-key'] || ''} ${req.headers.authorization || ''} ${search}`);
     if (trap) {
-      totals.trapHits += 1;
+      tally('trapHits');
       trapCounts[trap.name] = (trapCounts[trap.name] || 0) + 1;
     }
     const meant = deliberate(req, Boolean(trap?.ownLink));
@@ -267,10 +338,10 @@ function botquest(options = {}) {
     const rule = trap || fakeKey ? undefined : idRule(clean);
     let overLimit = false;
     if (rule && visitor.flaggedUntil <= now) {
-      const tooMany = !mayRead(visitor, rule, clean, rule.visitor, now);
+      const tooMany = tooManyIds || !mayRead(visitor, rule, clean, rule.visitor, now);
       if (tooMany && meant) flag(req, id, visitor, `ids ${rule.pattern}`, now);
       // Others may share this IP or route, so going over these limits is not proof about one visitor.
-      overLimit = tooMany || !mayRead(origin, rule, clean, rule.network, now) ||
+      overLimit = tooMany || sharedIdsUsed || !mayRead(origin, rule, clean, rule.network, now) ||
         (rule.total !== Infinity && !mayRead(rule.everyone, rule, clean, rule.total, now));
     }
 
@@ -279,11 +350,11 @@ function botquest(options = {}) {
     const received = rule && ['GET', 'HEAD'].includes(req.method) && visitor.served?.has(clean);
     if (received && !trap && !fakeKey) return undefined;
     if (overLimit && !flagged) {
-      totals.limited += 1;
+      tally('limited');
       return mode === 'protect' ? 'limit' : undefined;
     }
     if (flagged || trap) {
-      totals.quested += 1;
+      tally('quested');
       if (mode === 'log') {
         if (trap) res.once('finish', () => { if (res.statusCode < 400) conflicts.add(trap.name); });
         return undefined;
@@ -305,12 +376,32 @@ function botquest(options = {}) {
     const badNetwork = origin.caught >= BAD_NETWORK && now - origin.caughtAt < flagMinutes * MINUTE;
     // Many failures on one IP under different names: the same, but people may share the IP.
     const noisyNetwork = weakScore(origin, now) >= SUSPICIOUS * 3;
-    const tooManyLogins = req.method === 'POST' && logins.has(clean) &&
-      !mayLogin([[visitor, visitorTries], [origin, networkTries]], res, now);
-    if (tooManyLogins || (weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
-        ((badNetwork || noisyNetwork) && origin.count > networkLimit)) {
-      totals.limited += 1;
+    const soft = (weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
+      ((badNetwork || noisyNetwork) && origin.count > networkLimit);
+    const isLogin = req.method === 'POST' && logins.has(clean);
+    if (challenge && mode === 'protect') {
+      if (clean === CHECK_PATH) {
+        if (visitor.count > busyLimit || origin.count > busyLimit) return 'limit'; // each answer costs a call to the provider
+        return req.method === 'POST' ? 'verify' : 'check';
+      }
+      // People who proved they are human skip the shared and weak limits, but no other limit.
+      const passed = visitor.count <= busyLimit && hasPass(req, id, now);
+      if ((soft || (isLogin && spray.until > now)) && !passed) {
+        tally('limited');
+        return 'check';
+      }
+    } else if (soft) {
+      tally('limited');
       if (mode === 'protect') return 'limit';
+    }
+    if (isLogin) {
+      if (loginsUsed || !mayLogin([[visitor, visitorTries], [origin, networkTries]], res, now)) {
+        tally('limited');
+        if (mode === 'protect') return 'limit';
+      }
+      res.once('finish', () => {
+        if (res.statusCode >= 400 && res.statusCode < 500) loginFailed().catch(onError);
+      });
     }
 
     // Many failed logins or missing pages look like scanning.
@@ -349,44 +440,109 @@ function botquest(options = {}) {
     return undefined;
   }
 
-  /** Slow checks (DNS and the shared store). Returns nothing when no waiting is needed. */
+  /** Limits shared by all servers. This server's own counts apply as well, also when the store is down. */
+  async function sharedLimits(req, id, visitor) {
+    const now = Date.now();
+    if (visitor.flaggedUntil <= now && now - visitor.checkedAt > STORE_CHECK) {
+      visitor.checkedAt = now;
+      const until = Number(await store.get(keys.tag('visitor', id)));
+      if (until > Date.now()) visitor.flaggedUntil = until;
+    }
+    if (visitor.flaggedUntil > Date.now()) return {};
+    const clean = normalize((req.originalUrl || req.url).split('?')[0]);
+    if (findTrap(clean, id)) return {};
+    const seconds = ID_WINDOW / 1000;
+    const address = network(clientIp(req));
+
+    const rule = idRule(clean);
+    if (rule) {
+      const full = (who, limit) => store.full(`ids:${keys.tag('ids', `${rule.pattern}|${who}`)}`, keys.tag('id', clean), limit, seconds);
+      if (await full(`visitor|${id}`, rule.visitor)) return { tooManyIds: true };
+      if (await full(`network|${address}`, rule.network)) return { sharedIdsUsed: true };
+      if (rule.total !== Infinity && await full('everyone', rule.total)) return { sharedIdsUsed: true };
+    }
+    if (req.method === 'POST' && logins.has(clean)) {
+      const taken = [];
+      const giveBack = () => { for (const key of taken) store.giveBack(key); };
+      for (const [who, limit] of [[`visitor|${id}`, visitorTries], [`network|${address}`, networkTries]]) {
+        const key = `login:${keys.tag('login', who)}`;
+        if (await store.spent(key, limit, seconds)) {
+          giveBack();
+          return { tooManyLogins: true };
+        }
+        taken.push(key);
+      }
+      return { giveBack };
+    }
+    return {};
+  }
+
+  /** Slow checks (DNS and the shared store). Gives a promise only when there is something to wait for. */
   function prepare(req, id) {
     const engine = searchEngines
       ? crawler(clientIp(req).replace(/^::ffff:/i, ''), req.headers['user-agent'] || '')
       : undefined;
-    const waits = [];
-    if (engine instanceof Promise) waits.push(engine);
-    if (store) {
-      const now = Date.now();
-      const visitor = visitorFor(id);
-      if (visitor.flaggedUntil <= now && now - visitor.checkedAt > STORE_CHECK) {
-        visitor.checkedAt = now;
-        waits.push(store.get(keys.tag('visitor', id)).then((until) => {
-          if (Number(until) > Date.now()) visitor.flaggedUntil = Number(until);
-        }));
-      }
+    if (!store) return engine instanceof Promise ? engine.then((result) => ({ engine: result })) : { engine };
+    return Promise.all([engine, sharedLimits(req, id, visitorFor(id))]).then(([result, limits]) => ({ engine: result, ...limits }));
+  }
+
+  function tooMany(req, res, seconds = 60) {
+    res.statusCode = 429;
+    res.setHeader('Retry-After', String(seconds));
+    return res.end('Too Many Requests');
+  }
+
+  /** Shows the human check, or tells a script where to find it. */
+  function askHuman(req, res) {
+    const url = req.originalUrl || req.url;
+    const isPage = ['GET', 'HEAD'].includes(req.method) && /text\/html/.test(req.headers.accept || '');
+    if (normalize(url.split('?')[0]) === CHECK_PATH) {
+      return reply(req, res, checkPage(challenge, new URLSearchParams(url.split(/\?(.*)/s)[1]).get('to')));
     }
-    return waits.length
-      ? Promise.all(waits).then(([first]) => (engine instanceof Promise ? first : engine))
-      : { engine };
+    if (isPage) return reply(req, res, checkPage(challenge, url));
+    res.setHeader('Retry-After', '60');
+    return reply(req, res, { status: 429, type: 'application/json', body: JSON.stringify({ error: 'check_required', check: CHECK_PATH }) });
+  }
+
+  async function verifyHuman(req, res, id) {
+    let to = '/';
+    let passed = false;
+    try {
+      const form = await readForm(req);
+      to = localPath(form.to);
+      const token = form[challenge.field];
+      passed = typeof token === 'string' && token !== '' && token.length <= 4096 &&
+        (await challenge.verify(token, clientIp(req))) === true;
+    } catch (err) {
+      onError(err);
+    }
+    if (!passed) return reply(req, res, checkPage(challenge, to, true));
+    const until = Date.now() + passMinutes * MINUTE;
+    const secure = req.secure || req.socket.encrypted ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `bq_pass=${until}.${passTag(id, until)}; Path=/; Max-Age=${passMinutes * 60}; HttpOnly; SameSite=Lax${secure}`);
+    res.setHeader('Location', to);
+    return reply(req, res, { status: 303, type: 'text/plain', body: '' });
   }
 
   function middleware(req, res, next) {
     let id;
-    const decide = (engine) => {
+    const decide = (ready) => {
+      const checks = ready || {};
       let action;
       try {
-        action = inspect(req, res, id, engine);
+        action = inspect(req, res, id, checks);
+        if (checks.giveBack) {
+          if (action) checks.giveBack(); // the login was never tried
+          else res.once('finish', () => { if (res.statusCode < 400) checks.giveBack(); });
+        }
       } catch (err) {
         onError(err); // never break the host app
         return next();
       }
       if (!action) return next();
-      if (action === 'limit') {
-        res.statusCode = 429;
-        res.setHeader('Retry-After', '60');
-        return res.end('Too Many Requests');
-      }
+      if (action === 'limit') return tooMany(req, res);
+      if (action === 'check') return askHuman(req, res);
+      if (action === 'verify') return verifyHuman(req, res, id).catch((err) => { onError(err); res.destroy(); });
       return send(req, res, action);
     };
 
@@ -401,15 +557,18 @@ function botquest(options = {}) {
       return next();
     }
     if (allowed) return next();
-    if (!(ready instanceof Promise)) return decide(ready.engine);
+    if (!(ready instanceof Promise)) return decide(ready);
     ready.catch((err) => { onError(err); }).then(decide);
   }
+  mark(middleware, 'main', { idLimits: Object.keys(idLimits || {}), loginPaths });
 
   middleware.stats = () => ({
     mode,
     ...totals,
     reasons: { ...reasons },
     traps: { ...trapCounts },
+    underAttack: spray.until > Date.now(),
+    days: [...days].map(([day, counts]) => ({ day, ...counts })),
     conflicts: [...conflicts],
     exposed: [...exposed].filter(([, ids]) => ids.size >= EXPOSED).map(([route, ids]) => ({ route, records: ids.size })),
     scoreboard: [...bots]
@@ -417,7 +576,13 @@ function botquest(options = {}) {
       .sort((a, b) => b.level - a.level || b.wastedMs - a.wastedMs)
       .slice(0, 50),
   });
-  middleware.report = (opts) => createReport(middleware.stats, opts);
+  middleware.report = (opts) => mark(createReport(middleware.stats, opts), 'report');
+
+  /** Saves the report now. Call it before your app stops. */
+  middleware.flush = flush;
+
+  /** Lists risky routes, see src/audit.js. */
+  middleware.audit = (app, opts) => audit(app, opts);
 
   /** Lines to add to robots.txt so well-behaved crawlers stay out of the traps. */
   middleware.robots = () =>
@@ -437,7 +602,7 @@ function botquest(options = {}) {
     try {
       const value = req.body?.[formField];
       if (!value || allow(req)) return next();
-      totals.formHits += 1;
+      tally('formHits');
       weakScore(visitorFor(String(visitorKey(req))), Date.now(), PENALTY);
       emit({ type: 'form', bot: keys.world(String(visitorKey(req))), mode, ip: clientIp(req) });
     } catch (err) {
@@ -451,7 +616,7 @@ function botquest(options = {}) {
   /** The same answer whether the record exists or not. */
   function refuse(req, res, suspicious = true) {
     try {
-      totals.denied += 1;
+      tally('denied');
       const now = Date.now();
       const id = String(visitorKey(req));
       const visitor = visitorFor(id);
@@ -485,7 +650,7 @@ function botquest(options = {}) {
   /** Access control: only links made by sign() get in. Enforced in log mode too. */
   middleware.signed = () => {
     needSecret();
-    return function botquestSigned(req, res, next) {
+    return mark(function botquestSigned(req, res, next) {
       const [path, search = ''] = (req.originalUrl || req.url).split(/\?(.*)/s);
       const query = new URLSearchParams(search);
       const expires = query.get('expires') || '';
@@ -494,7 +659,7 @@ function botquest(options = {}) {
       const genuine = given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
       if (genuine && Number(expires) * 1000 > Date.now() && ['GET', 'HEAD'].includes(req.method)) return next();
       return refuse(req, res, !genuine); // an old but genuine link is not an attack
-    };
+    }, 'signed');
   };
 
   /**
@@ -503,26 +668,33 @@ function botquest(options = {}) {
    */
   middleware.login = (account) => {
     if (typeof account !== 'function') throw new Error('botquest: login() needs a function that returns the account name');
-    return function botquestLogin(req, res, next) {
+    return mark(async function botquestLogin(req, res, next) {
       let allowed = true;
       try {
         const name = account(req);
         if (typeof name === 'string' && name) {
           const who = keys.tag('account', name.trim().toLowerCase());
-          const home = `${who}|${network(clientIp(req))}`;
-          const known = homes.has(home);
+          const home = keys.tag('home', `${who}|${network(clientIp(req))}`);
+          const known = homes.has(home) || Boolean(store && Number(await store.get(`home:${home}`)));
           const counter = known ? homes.touch(home, () => ({})) : accounts.touch(who, () => ({}));
-          allowed = mayLogin([[counter, accountTries]], res, Date.now(), () => homes.touch(home, () => ({})));
-          if (!allowed) totals.limited += 1;
+          const key = `account:${known ? home : who}`;
+          const remember = () => {
+            homes.touch(home, () => ({}));
+            if (store) {
+              store.giveBack(key);
+              store.set(`home:${home}`, 1, HOME_DAYS * DAY / 1000);
+            }
+          };
+          allowed = !(store && await store.spent(key, accountTries, ID_WINDOW / 1000)) &&
+            mayLogin([[counter, accountTries]], res, Date.now(), remember);
+          if (!allowed) tally('limited');
         }
       } catch (err) {
         onError(err);
       }
       if (allowed || mode === 'log') return next();
-      res.statusCode = 429;
-      res.setHeader('Retry-After', '600');
-      return res.end('Too Many Requests');
-    };
+      return tooMany(req, res, 600);
+    }, 'login');
   };
 
   /**
@@ -531,7 +703,7 @@ function botquest(options = {}) {
    */
   middleware.owner = (check) => {
     if (typeof check !== 'function') throw new Error('botquest: owner() needs a function');
-    return async function botquestOwner(req, res, next) {
+    return mark(async function botquestOwner(req, res, next) {
       let allowed = false;
       try {
         allowed = (await check(req)) === true;
@@ -539,10 +711,10 @@ function botquest(options = {}) {
         onError(err);
       }
       return allowed ? next() : refuse(req, res);
-    };
+    }, 'owner');
   };
 
   return middleware;
 }
 
-module.exports = { botquest, redisStore };
+module.exports = { botquest, redisStore, turnstile, webhook, fileHistory, audit };
