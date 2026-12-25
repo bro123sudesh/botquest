@@ -29,8 +29,8 @@
   "devDependencies": {
     "express": "^5.0.0",
     "express4": "npm:express@^4.19.0",
-    "ioredis": "^5.11.1",
-    "redis": "^5.12.5"
+    "ioredis": "^6.2.0",
+    "redis": "^6.4.0"
   },
   "repository": {
     "type": "git",
