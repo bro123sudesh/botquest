@@ -25,9 +25,11 @@ export interface BotQuestOptions {
   traps?: { disable?: string[]; add?: string[] };
   decoys?: Record<string, (ctx: DecoyContext) => unknown>;
   /** Private routes and how many different records one visitor may read in 10 minutes. */
-  idLimits?: Record<string, number>;
-  /** Login routes: 10 failed POSTs per visitor and 30 per IP in 10 minutes. */
+  idLimits?: Record<string, number | { visitor: number; network?: number; total?: number }>;
+  /** Login routes with a limit on failed POSTs per visitor and per IP. */
   loginPaths?: string[];
+  /** Failed logins allowed in 10 minutes. Defaults: visitor 5, network 10, account 5. */
+  loginTries?: { visitor?: number; network?: number; account?: number };
   store?: BotQuestStore;
   searchEngines?: boolean;
   resolver?: {
@@ -72,6 +74,9 @@ export interface BotQuestMiddleware {
   stats(): BotQuestStats;
   report(options: { password: string }): (req: IncomingMessage, res: ServerResponse) => void;
   robots(): string;
+  login(account: (req: any) => string | undefined): (req: any, res: any, next: (err?: any) => void) => void;
+  sign(path: string, options?: { days?: number }): string;
+  signed(): (req: any, res: any, next: (err?: any) => void) => void;
   owner(check: (req: any) => boolean | Promise<boolean>): (req: any, res: any, next: (err?: any) => void) => Promise<void>;
   link(req: any): string;
   field(): string;

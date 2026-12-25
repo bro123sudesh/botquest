@@ -18,11 +18,9 @@ const SCAN_SIZE = 8; // different missing scanner files that count as a scan
 const SCAN_WINDOW = 10 * MINUTE;
 const MAX_MISSING = 100; // missing paths remembered per visitor
 const ID_WINDOW = 10 * MINUTE;
-const NETWORK_IDS = 3; // one IP may read this many times the ids one visitor may
 const MAX_DENIED = 3; // other people's records requested before the visitor is caught
 const EXPOSED = 5; // different records served without a login before the report warns
-const LOGIN_TRIES = 10; // failed logins per visitor in 10 minutes
-const NETWORK_TRIES = 30; // and per IP
+const DAY = 1440 * MINUTE;
 const BAD_NETWORK = 3; // caught identities on one IP before the whole IP is limited
 const STORE_CHECK = 5000; // how often a visitor is looked up in the shared store
 
@@ -72,6 +70,7 @@ function botquest(options = {}) {
     decoys,
     idLimits,
     loginPaths = [],
+    loginTries: { visitor: visitorTries = 5, network: networkTries = 10, account: accountTries = 5 } = {},
     store: rawStore,
     searchEngines = true,
     resolver,
@@ -118,6 +117,8 @@ function botquest(options = {}) {
   const reasons = {};
   const conflicts = new Set();
   const exposed = new Recent(200);
+  const accounts = new Recent(maxVisitors);
+  const homes = new Recent(maxVisitors);
   let delayed = 0;
 
   function emit(event) {
@@ -136,14 +137,16 @@ function botquest(options = {}) {
   const networkFor = (ip) => networks.touch(network(ip), () => ({ ...newCounter(), caught: 0, caughtAt: 0, weak: 0, weakAt: Date.now() }));
 
   /** Counts a login attempt up front, so many at once cannot slip through. Success gives it back. */
-  function mayLogin(readers, res, now) {
+  function mayLogin(readers, res, now, onSuccess = () => {}) {
     for (const [reader] of readers) {
       if (!reader.tries || now - reader.triesAt > ID_WINDOW) { reader.tries = 0; reader.triesAt = now; }
     }
     if (readers.some(([reader, limit]) => reader.tries >= limit)) return false;
     for (const [reader] of readers) reader.tries += 1;
     res.once('finish', () => {
-      if (res.statusCode < 400) for (const [reader] of readers) reader.tries = Math.max(0, reader.tries - 1);
+      if (res.statusCode >= 400) return;
+      for (const [reader] of readers) reader.tries = Math.max(0, reader.tries - 1);
+      onSuccess();
     });
     return true;
   }
@@ -264,9 +267,11 @@ function botquest(options = {}) {
     const rule = trap || fakeKey ? undefined : idRule(clean);
     let overLimit = false;
     if (rule && visitor.flaggedUntil <= now) {
-      overLimit = !mayRead(visitor, rule, clean, rule.limit, now) ||
-        !mayRead(origin, rule, clean, rule.limit * NETWORK_IDS, now);
-      if (overLimit && meant) flag(req, id, visitor, `ids ${rule.pattern}`, now);
+      const tooMany = !mayRead(visitor, rule, clean, rule.visitor, now);
+      if (tooMany && meant) flag(req, id, visitor, `ids ${rule.pattern}`, now);
+      // Others may share this IP or route, so going over these limits is not proof about one visitor.
+      overLimit = tooMany || !mayRead(origin, rule, clean, rule.network, now) ||
+        (rule.total !== Infinity && !mayRead(rule.everyone, rule, clean, rule.total, now));
     }
 
     const flagged = visitor.flaggedUntil > now;
@@ -301,7 +306,7 @@ function botquest(options = {}) {
     // Many failures on one IP under different names: the same, but people may share the IP.
     const noisyNetwork = weakScore(origin, now) >= SUSPICIOUS * 3;
     const tooManyLogins = req.method === 'POST' && logins.has(clean) &&
-      !mayLogin([[visitor, LOGIN_TRIES], [origin, NETWORK_TRIES]], res, now);
+      !mayLogin([[visitor, visitorTries], [origin, networkTries]], res, now);
     if (tooManyLogins || (weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
         ((badNetwork || noisyNetwork) && origin.count > networkLimit)) {
       totals.limited += 1;
@@ -443,6 +448,83 @@ function botquest(options = {}) {
     return send(req, res, { status: 200, type: 'application/json', body: '{"ok":true}' });
   };
 
+  /** The same answer whether the record exists or not. */
+  function refuse(req, res, suspicious = true) {
+    try {
+      totals.denied += 1;
+      const now = Date.now();
+      const id = String(visitorKey(req));
+      const visitor = visitorFor(id);
+      if (!visitor.denied || now - visitor.deniedAt > ID_WINDOW) { visitor.denied = new Set(); visitor.deniedAt = now; }
+      if (suspicious && visitor.denied.size < MAX_DENIED) {
+        visitor.denied.add(normalize((req.originalUrl || req.url).split('?')[0]));
+      }
+      if (suspicious && visitor.denied.size >= MAX_DENIED && deliberate(req, false)) flag(req, id, visitor, 'denied records', now);
+    } catch (err) {
+      onError(err);
+    }
+    res.statusCode = 404;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end('{"error":"Not found"}');
+  }
+
+  const signature = (path, expires) => keys.tag('signed-url', `${expires}|${path}`);
+  function needSecret() {
+    if (!options.secret) throw new Error('botquest: signed links need your own secret, or they break on restart');
+  }
+
+  /** Makes a link that opens one private page without a login. */
+  middleware.sign = (path, { days = 30 } = {}) => {
+    needSecret();
+    if (!/^\/[^?#\s]*$/.test(path) || !(days > 0)) throw new Error('botquest: sign() needs a path without "?" and a positive number of days');
+    const expires = Math.floor((Date.now() + days * DAY) / 1000);
+    return `${path}?expires=${expires}&sig=${signature(path, expires)}`;
+  };
+
+  /** Access control: only links made by sign() get in. Enforced in log mode too. */
+  middleware.signed = () => {
+    needSecret();
+    return function botquestSigned(req, res, next) {
+      const [path, search = ''] = (req.originalUrl || req.url).split(/\?(.*)/s);
+      const query = new URLSearchParams(search);
+      const expires = query.get('expires') || '';
+      const given = Buffer.from(query.get('sig') || '');
+      const wanted = Buffer.from(signature(path, expires));
+      const genuine = given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
+      if (genuine && Number(expires) * 1000 > Date.now() && ['GET', 'HEAD'].includes(req.method)) return next();
+      return refuse(req, res, !genuine); // an old but genuine link is not an attack
+    };
+  };
+
+  /**
+   * Limits failed logins for each account, from any number of IPs. Put it after the body parser.
+   * An IP that logged in to the account before has its own count, so attackers cannot lock the owner out.
+   */
+  middleware.login = (account) => {
+    if (typeof account !== 'function') throw new Error('botquest: login() needs a function that returns the account name');
+    return function botquestLogin(req, res, next) {
+      let allowed = true;
+      try {
+        const name = account(req);
+        if (typeof name === 'string' && name) {
+          const who = keys.tag('account', name.trim().toLowerCase());
+          const home = `${who}|${network(clientIp(req))}`;
+          const known = homes.has(home);
+          const counter = known ? homes.touch(home, () => ({})) : accounts.touch(who, () => ({}));
+          allowed = mayLogin([[counter, accountTries]], res, Date.now(), () => homes.touch(home, () => ({})));
+          if (!allowed) totals.limited += 1;
+        }
+      } catch (err) {
+        onError(err);
+      }
+      if (allowed || mode === 'log') return next();
+      res.statusCode = 429;
+      res.setHeader('Retry-After', '600');
+      return res.end('Too Many Requests');
+    };
+  };
+
   /**
    * Access control for one route: `check(req)` must return true for the record's owner.
    * Unlike the rest of BotQuest this is enforced in log mode too, and an error means "no".
@@ -456,23 +538,7 @@ function botquest(options = {}) {
       } catch (err) {
         onError(err);
       }
-      if (allowed) return next();
-      try {
-        const now = Date.now();
-        const id = String(visitorKey(req));
-        const visitor = visitorFor(id);
-        if (!visitor.denied || now - visitor.deniedAt > ID_WINDOW) { visitor.denied = new Set(); visitor.deniedAt = now; }
-        const path = normalize((req.originalUrl || req.url).split('?')[0]);
-        totals.denied += 1;
-        if (visitor.denied.size < MAX_DENIED) visitor.denied.add(path);
-        if (visitor.denied.size >= MAX_DENIED && deliberate(req, false)) flag(req, id, visitor, 'denied records', now);
-      } catch (err) {
-        onError(err);
-      }
-      res.statusCode = 404; // the same answer whether the record exists or not
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
-      return res.end('{"error":"Not found"}');
+      return allowed ? next() : refuse(req, res);
     };
   };
 

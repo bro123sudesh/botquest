@@ -82,12 +82,25 @@ Every run was rate limited, after about 31 requests, or 121 when the user agent 
 | Reads 300 orders, with one IP or a new IP every time | 0 |
 | Reads 500 invoices from one IP | 5, or 15 when changing user agent |
 | Reads 500 invoices from 20 IPs | 100 |
-| Reads 500 invoices with a new IP every time | **500** (use `owner()`) |
+| Reads 500 invoices with a new IP every time | **500** (see 0.6 below) |
 | Guesses 500 passwords from one IP | 10, or 30 when changing user agent (500 before 0.5) |
 | Reads 200 public products slowly enough | 200, public data is not blocked |
 | Sends 200 attack strings to a search route | 30 |
 
 **Random tests.** Ten runs with different seeds sent 105,000 mixed requests from normal users and bots. There were no crashes, 5xx answers or leaked orders, no visitor went over the invoice limit, and no normal user was blocked.
+
+### After the 0.6 changes
+
+The same attacks again, 500 requests each, ten at a time:
+
+| Attack | One IP | One IP, new user agent | New IP every time |
+|---|---|---|---|
+| Invoices with `idLimits` of 5 | 5 | 5 | **500** |
+| Invoices with a route `total` of 50 | 5 | 5 | 50 |
+| Invoices with `signed()` | 0 | 0 | 0 |
+| Passwords for one account with `login()` | 5 | 5 | 5 |
+
+ID limits alone still cannot stop a bot with many IPs. Trying one common password on many different accounts from many IPs is not stopped either. Three more random runs, 31,500 requests, found no problems.
 
 ## Catching bots
 

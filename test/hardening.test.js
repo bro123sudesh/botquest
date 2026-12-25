@@ -352,7 +352,7 @@ test('id limits stop a visitor who goes straight for private records', async (t)
 
 test('id limits also hold for changing user agents, odd spellings and spoofed headers', async (t) => {
   const { get } = await start(t, { idLimits: { '/api/orders/:id': 5 } }, (app) => orders(app));
-  assert.ok(await leaked(get, all, (id) => ({ ua: `x${id}` })) <= 15);
+  assert.ok(await leaked(get, all, (id) => ({ ua: `x${id}` })) <= 5);
   const odd = all.flatMap((id) => [`0${id}`, `${id}/`, `%31${String(id).slice(1)}`]);
   assert.ok(await leaked(get, odd, () => ({ ip: '198.51.100.8' })) <= 15);
   const spoof = { ip: '198.51.100.9', 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' };
@@ -418,8 +418,8 @@ test('password guessing is stopped, but a normal login is not', async (t) => {
     headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, 'user-agent': ua },
   })).status;
   const tried = async (n, ip, ua) => (await Promise.all(Array.from({ length: n }, (_, i) => login('wrong', ip, ua(i))))).filter((s) => s === 401).length;
-  assert.equal(await tried(100, '198.51.100.1', () => 'x'), 10);
-  assert.equal(await tried(100, '198.51.100.2', (i) => `x${i}`), 30);
+  assert.equal(await tried(100, '198.51.100.1', () => 'x'), 5);
+  assert.equal(await tried(100, '198.51.100.2', (i) => `x${i}`), 10);
   for (let i = 0; i < 25; i++) assert.equal(await login('right', '198.51.100.3'), 200);
   assert.equal(await login('wrong', '198.51.100.4'), 401);
   assert.equal(await login('right', '198.51.100.4'), 200);
@@ -432,4 +432,45 @@ test('changing the user agent does not help a path guesser on one IP', async (t)
   for (let i = 0; i < 300; i++) if ((await get(`/api/guess${i}`, { ua: `x${i}` })).status === 404) answered += 1;
   assert.ok(answered <= 90, String(answered));
   assert.equal(await isReal({ ip: '203.0.113.4' }), true);
+});
+
+test('signed links open one page only, from any IP', async (t) => {
+  const secret = 'a-secret-for-this-test';
+  let g;
+  const { get, guard } = await start(t, { secret, mode: 'log' }, (app, guard_) => { g = guard_; orders(app, g.signed()); });
+  assert.equal(await leaked(get, all, (id) => ({ ip: `198.51.100.${id - 990}` })), 0, 'a new IP every time');
+  const link = g.sign('/api/orders/1007');
+  const open = async (url, init) => (await get(url, { ip: '203.0.113.1' }, init)).status;
+  assert.equal(await open(link), 200);
+  assert.equal(await open(link.replace('1007', '1008')), 404);
+  assert.equal(await open(link.replace(/expires=\d+/, 'expires=9999999999')), 404);
+  assert.equal(await open(link.replace(/sig=.*/, 'sig=')), 404);
+  assert.equal(await open(link, { method: 'POST' }), 404);
+  const old = g.sign('/api/orders/1007', { days: 1e-9 });
+  assert.equal(await open(old), 404);
+  assert.ok(guard.stats().denied > 40);
+  assert.throws(() => botquest().signed());
+  assert.throws(() => g.sign('/api/orders/1007?x=1'));
+});
+
+test('a route-wide cap holds when every request uses a new IP', async (t) => {
+  const { get, guard } = await start(t, { idLimits: { '/api/orders/:id': { visitor: 5, total: 12 } } }, (app) => orders(app));
+  assert.equal(await leaked(get, all, (id) => ({ ip: `198.51.100.${id - 990}` })), 12);
+  assert.equal(guard.stats().quested, 0, 'nobody is blamed for a shared limit');
+});
+
+test('password guessing on one account is stopped across IPs without locking out its owner', async (t) => {
+  const { port } = await start(t, {}, (app, g) => app.post('/login', express.json(), g.login((q) => q.body.email), (q, r) =>
+    (q.body.p === 'right' ? r.json({ ok: true }) : r.status(401).json({ error: 'bad' }))));
+  const login = async (email, p, ip, ua = 'x') => (await fetch(`http://127.0.0.1:${port}/login`, {
+    method: 'POST', body: JSON.stringify({ email, p }),
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, 'user-agent': ua },
+  })).status;
+  assert.equal(await login('ada@site.example', 'right', '203.0.113.1'), 200);
+  const tries = await Promise.all(Array.from({ length: 200 }, (_, i) =>
+    login(i % 2 ? 'ada@site.example' : ' ADA@site.example', `guess${i}`, `198.18.0.${i}`, `x${i}`)));
+  assert.equal(tries.filter((s) => s === 401).length, 5);
+  assert.equal(await login('ada@site.example', 'right', '198.18.1.1'), 429, 'even the right password');
+  assert.equal(await login('ada@site.example', 'right', '203.0.113.1'), 200, 'the owner still gets in');
+  assert.equal(await login('bob@site.example', 'right', '198.18.1.1'), 200, 'other accounts are fine');
 });
