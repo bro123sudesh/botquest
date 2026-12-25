@@ -137,6 +137,8 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 - This is one layer. You still need authentication, permission checks, input validation and login rate limits.
 - It cannot stop a large DDoS attack. Use a CDN or firewall for that.
 - Simple scanners will not play the quest, and a careful agent may recognise it.
+- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Deception only acts once a visitor touches a trap. In testing, an agent that knew a real URL and went directly to it was never flagged and read real data. Fix the vulnerability; BotQuest does not.
+- **A suspicious attacker may recognise the quest.** When AI agents were warned that honeypots might be present, they identified the fake world and did not waste much time in it.
 - **A bot that uses a new IP for every request is not stopped** unless each request is itself a trap or uses a fake key.
 - Reports are kept in memory, so a restart clears them. Without Redis, so are caught bots.
 - People who share an IP and have the same browser version count as one visitor, and everyone on an IP with several caught bots shares a lower limit. Pass your own `key` if that is a problem.
