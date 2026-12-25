@@ -10,10 +10,10 @@ A caught bot finds a fake `.env`, uses its fake key on a fake admin API, digs a 
 
 ## Install
 
-Not on npm yet. Install it from GitHub, replacing `OWNER`:
+Not on npm yet. Install it from GitHub:
 
 ```bash
-npm install github:OWNER/botquest
+npm install github:bro123sudesh/botquest
 ```
 
 ## Use
