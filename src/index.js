@@ -6,6 +6,7 @@ const { createKeys } = require('./keys');
 const { createQuest } = require('./quest');
 const { createReport } = require('./report');
 const { createCrawlerCheck } = require('./crawlers');
+const { buildIdRules, idTemplate } = require('./ids');
 const { redisStore, safeStore } = require('./store');
 
 const MINUTE = 60_000;
@@ -16,6 +17,10 @@ const IDLE_GAP = 5 * MINUTE; // longer silences do not count as wasted time
 const SCAN_SIZE = 8; // different missing scanner files that count as a scan
 const SCAN_WINDOW = 10 * MINUTE;
 const MAX_MISSING = 100; // missing paths remembered per visitor
+const ID_WINDOW = 10 * MINUTE;
+const NETWORK_IDS = 3; // one IP may read this many times the ids one visitor may
+const MAX_DENIED = 3; // other people's records requested before the visitor is caught
+const EXPOSED = 5; // different records served without a login before the report warns
 const BAD_NETWORK = 3; // caught identities on one IP before the whole IP is limited
 const STORE_CHECK = 5000; // how often a visitor is looked up in the shared store
 
@@ -63,6 +68,7 @@ function botquest(options = {}) {
     secret = crypto.randomBytes(32).toString('hex'),
     traps: trapOptions,
     decoys,
+    idLimits,
     store: rawStore,
     searchEngines = true,
     resolver,
@@ -93,6 +99,7 @@ function botquest(options = {}) {
   if (rawStore && !options.secret) throw new Error('botquest: a store needs the same secret on every server');
 
   const traps = buildTraps(trapOptions);
+  const idRule = buildIdRules(idLimits);
   const keys = createKeys(secret);
   const store = rawStore && safeStore(rawStore, onError);
   const crawler = createCrawlerCheck(new Recent(1000), resolver);
@@ -102,10 +109,11 @@ function botquest(options = {}) {
   const visitors = new Recent(maxVisitors);
   const networks = new Recent(maxVisitors);
   const bots = new Recent(1000);
-  const totals = { requests: 0, trapHits: 0, formHits: 0, quested: 0, limited: 0 };
+  const totals = { requests: 0, trapHits: 0, formHits: 0, quested: 0, limited: 0, denied: 0 };
   const trapCounts = {};
   const reasons = {};
   const conflicts = new Set();
+  const exposed = new Recent(200);
   let delayed = 0;
 
   function emit(event) {
@@ -119,9 +127,20 @@ function botquest(options = {}) {
   }
 
   const visitorFor = (id) => visitors.touch(id, () => ({
-    ...newCounter(), flaggedUntil: 0, weak: 0, weakAt: Date.now(), missing: null, missingAt: 0, probes: 0, checkedAt: 0,
+    ...newCounter(), flaggedUntil: 0, weak: 0, weakAt: Date.now(), served: null, missing: null, missingAt: 0, probes: 0, checkedAt: 0,
   }));
   const networkFor = (ip) => networks.touch(network(ip), () => ({ ...newCounter(), caught: 0, caughtAt: 0 }));
+
+  /** Remembers which ids were read. Returns false when a new id would go over the limit. */
+  function mayRead(reader, rule, path, limit, now) {
+    if (!reader.ids || now - reader.idsAt > ID_WINDOW) { reader.ids = new Map(); reader.idsAt = now; }
+    const seen = reader.ids.get(rule.pattern) || new Set();
+    reader.ids.set(rule.pattern, seen);
+    if (seen.has(path)) return true;
+    if (seen.size >= limit) return false;
+    seen.add(path);
+    return true;
+  }
 
   function weakScore(visitor, now, points = 0) {
     const minutes = (now - visitor.weakAt) / MINUTE;
@@ -224,7 +243,23 @@ function botquest(options = {}) {
       weakScore(visitor, now, PENALTY);
     }
 
+    // Private records: reading many different ids is how data is stolen without touching a trap.
+    const rule = trap || fakeKey ? undefined : idRule(clean);
+    let overLimit = false;
+    if (rule && visitor.flaggedUntil <= now) {
+      overLimit = !mayRead(visitor, rule, clean, rule.limit, now) ||
+        !mayRead(origin, rule, clean, rule.limit * NETWORK_IDS, now);
+      if (overLimit && meant) flag(req, id, visitor, `ids ${rule.pattern}`, now);
+    }
+
     const flagged = visitor.flaggedUntil > now;
+    // Records this visitor already received stay the same, so nothing seems to change.
+    const received = rule && ['GET', 'HEAD'].includes(req.method) && visitor.served?.has(clean);
+    if (received && !trap && !fakeKey) return undefined;
+    if (overLimit && !flagged) {
+      totals.limited += 1;
+      return mode === 'protect' ? 'limit' : undefined;
+    }
     if (flagged || trap) {
       totals.quested += 1;
       if (mode === 'log') {
@@ -238,6 +273,9 @@ function botquest(options = {}) {
       const query = new URLSearchParams(search);
       const sentKey = Boolean(req.headers['x-api-key'] || req.headers.authorization) ||
         [...query.keys()].some((k) => /key|token/i.test(k));
+      if (!trap && !fakeKey && visitor.missing?.has(clean)) {
+        return { status: 404, type: 'application/json', body: '{"error":"Not found"}' };
+      }
       return quest({ method: req.method, path, query, world, key: fakeKey, sentKey, trapped: Boolean(trap) });
     }
 
@@ -252,6 +290,14 @@ function botquest(options = {}) {
     // Many failed logins or missing pages look like scanning.
     res.once('finish', () => {
       const status = res.statusCode;
+      if (status === 200) {
+        if (rule) (visitor.served ??= new Set()).add(clean);
+        const template = req.headers.authorization || req.headers.cookie ? undefined : idTemplate(clean);
+        if (template) {
+          const records = exposed.touch(template, () => new Set());
+          if (records.size < 100) records.add(clean);
+        }
+      }
       if (status === 401 || status === 403) weakScore(visitor, Date.now(), 5);
       // A broken image on a page is not the visitor's doing, and repeats prove nothing.
       if (status !== 404 || !meant) return;
@@ -266,7 +312,7 @@ function botquest(options = {}) {
       weakScore(visitor, Date.now(), 2);
       if (looksLikeProbe(clean)) visitor.probes += 1;
       if (visitor.probes >= SCAN_SIZE) {
-        visitor.missing = null;
+        visitor.probes = 0;
         flag(req, id, visitor, 'scan', now);
       }
     });
@@ -335,6 +381,7 @@ function botquest(options = {}) {
     reasons: { ...reasons },
     traps: { ...trapCounts },
     conflicts: [...conflicts],
+    exposed: [...exposed].filter(([, ids]) => ids.size >= EXPOSED).map(([route, ids]) => ({ route, records: ids.size })),
     scoreboard: [...bots]
       .map(([id, { level, wastedMs, requests, ip, userAgent }]) => ({ id, level, wastedMs, requests, ip, userAgent }))
       .sort((a, b) => b.level - a.level || b.wastedMs - a.wastedMs)
@@ -369,6 +416,39 @@ function botquest(options = {}) {
     }
     if (mode === 'log') return next();
     return send(req, res, { status: 200, type: 'application/json', body: '{"ok":true}' });
+  };
+
+  /**
+   * Access control for one route: `check(req)` must return true for the record's owner.
+   * Unlike the rest of BotQuest this is enforced in log mode too, and an error means "no".
+   */
+  middleware.owner = (check) => {
+    if (typeof check !== 'function') throw new Error('botquest: owner() needs a function');
+    return async function botquestOwner(req, res, next) {
+      let allowed = false;
+      try {
+        allowed = (await check(req)) === true;
+      } catch (err) {
+        onError(err);
+      }
+      if (allowed) return next();
+      try {
+        const now = Date.now();
+        const id = String(visitorKey(req));
+        const visitor = visitorFor(id);
+        if (!visitor.denied || now - visitor.deniedAt > ID_WINDOW) { visitor.denied = new Set(); visitor.deniedAt = now; }
+        const path = normalize((req.originalUrl || req.url).split('?')[0]);
+        totals.denied += 1;
+        if (visitor.denied.size < MAX_DENIED) visitor.denied.add(path);
+        if (visitor.denied.size >= MAX_DENIED && deliberate(req, false)) flag(req, id, visitor, 'denied records', now);
+      } catch (err) {
+        onError(err);
+      }
+      res.statusCode = 404; // the same answer whether the record exists or not
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.end('{"error":"Not found"}');
+    };
   };
 
   return middleware;

@@ -136,7 +136,7 @@ test('search engines are verified by DNS, not by user agent', async (t) => {
 test('decoys return your own fake data for caught bots', async (t) => {
   const decoys = { '/api/orders/:id': ({ params, random }) => ({ id: params.id, total: random(100) }) };
   const { get } = await start(t, { decoys });
-  assert.equal((await get('/api/orders/7')).status, 404);
+  assert.equal((await get('/api/orders/6')).status, 404);
   await get('/.env');
   const a = await (await get('/api/orders/7')).json();
   assert.equal(a.id, '7');
@@ -322,4 +322,90 @@ test('memory stays bounded with many visitors', async (t) => {
   }
   assert.ok(guard.stats().scoreboard.length <= 50);
   assert.equal(guard.stats().trapHits, 1500);
+});
+
+const orders = (app, ...guards) => app.get('/api/orders/:id', ...guards, (q, r) => {
+  const id = Number(q.params.id);
+  if (!(id >= 1001 && id <= 1040)) return r.status(404).json({ error: 'Not found' });
+  return r.json({ id, private: true });
+});
+const leaked = async (get, ids, who = () => ({})) => {
+  const replies = await Promise.all(ids.map(async (id) => (await get(`/api/orders/${id}`, who(id))).text()));
+  return replies.filter((body) => body.includes('private')).length;
+};
+const all = Array.from({ length: 40 }, (_, i) => 1001 + i);
+
+test('id limits stop a visitor who goes straight for private records', async (t) => {
+  let changed = 0;
+  const { get, guard } = await start(t, { idLimits: { '/api/orders/:id': 5 } }, (app) => {
+    orders(app);
+    app.delete('/api/orders/:id', (q, r) => { changed += 1; r.end(); });
+  });
+  const mine = await (await get('/api/orders/1007')).text();
+  assert.equal(await leaked(get, all), 5, 'even when all requests arrive at once');
+  assert.equal(guard.stats().reasons.ids, 1);
+  assert.equal(await (await get('/api/orders/1007')).text(), mine, 'records already seen do not change');
+  assert.equal(changed, 0);
+  await get('/api/orders/1007', {}, { method: 'DELETE', headers: { 'user-agent': 'person', 'x-forwarded-for': '192.0.2.1' } });
+  assert.equal(changed, 0, 'a caught visitor can only read them');
+});
+
+test('id limits also hold for changing user agents, odd spellings and spoofed headers', async (t) => {
+  const { get } = await start(t, { idLimits: { '/api/orders/:id': 5 } }, (app) => orders(app));
+  assert.ok(await leaked(get, all, (id) => ({ ua: `x${id}` })) <= 15);
+  const odd = all.flatMap((id) => [`0${id}`, `${id}/`, `%31${String(id).slice(1)}`]);
+  assert.ok(await leaked(get, odd, () => ({ ip: '198.51.100.8' })) <= 15);
+  const spoof = { ip: '198.51.100.9', 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' };
+  assert.ok(await leaked(get, all, () => spoof) <= 5);
+});
+
+test('id limits leave normal customers and other routes alone', async (t) => {
+  const { get, isReal } = await start(t, { idLimits: { '/api/orders/:id': 5 } }, (app) => {
+    orders(app);
+    app.get('/api/products/:id', (q, r) => r.send('product'));
+  });
+  for (let i = 0; i < 30; i++) {
+    assert.equal(await leaked(get, [1001 + (i % 5)]), 1);
+    assert.equal(await (await get(`/api/products/${i}`)).text(), 'product');
+  }
+  assert.equal(await isReal(), true);
+});
+
+test('a path that was missing stays missing after the visitor is caught', async (t) => {
+  const { get } = await start(t, {}, (app) => orders(app));
+  assert.equal((await get('/api/orders/7')).status, 404);
+  await get('/.env');
+  assert.equal((await get('/api/orders/7')).status, 404);
+  assert.equal((await get('/api/orders/8')).status, 200);
+});
+
+test('owner() protects records in both modes and fails closed', async (t) => {
+  for (const mode of ['log', 'protect']) {
+    const { get, guard } = await start(t, { mode }, (app, g) => {
+      orders(app, g.owner(async (req) => {
+        if (req.headers['x-test-user'] === 'broken') throw new Error('database down');
+        return req.headers['x-test-user'] === req.params.id;
+      }));
+    });
+    assert.equal(await leaked(get, [1007], () => ({ 'x-test-user': '1007' })), 1);
+    assert.equal(await leaked(get, [1007], () => ({ ip: '198.51.100.1', 'x-test-user': 'broken' })), 0);
+    assert.equal(await leaked(get, all, (id) => ({ ip: `198.51.100.${id - 990}` })), 0, 'a new IP every time');
+    assert.equal(await leaked(get, all), 0);
+    assert.ok(guard.stats().denied > 0);
+    if (mode === 'protect') assert.equal(guard.stats().reasons['denied records'], 1);
+  }
+});
+
+test('the report points out routes that hand out records without a login', async (t) => {
+  const { get, guard } = await start(t, { mode: 'log' }, (app) => orders(app));
+  await leaked(get, all, () => ({ cookie: 'session=1' }));
+  assert.deepEqual(guard.stats().exposed, []);
+  await leaked(get, all);
+  assert.deepEqual(guard.stats().exposed, [{ route: '/api/orders/:id', records: 40 }]);
+});
+
+test('rejects bad id limits', () => {
+  assert.throws(() => botquest({ idLimits: { '/api/orders': 5 } }));
+  assert.throws(() => botquest({ idLimits: { '/api/orders/:id': 0 } }));
+  assert.throws(() => botquest().owner());
 });

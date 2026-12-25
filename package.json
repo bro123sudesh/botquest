@@ -1,6 +1,6 @@
 {
   "name": "botquest",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Express middleware that traps bots and AI agents in an endless fake hacking quest.",
   "main": "src/index.js",
   "types": "src/index.d.ts",
