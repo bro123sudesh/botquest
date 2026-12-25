@@ -31,6 +31,7 @@ export interface BotQuestOptions {
     lookup(name: string, options: { all: true }): Promise<{ address: string }[]>;
   };
   ip?: (req: any) => string;
+  open?: string[];
   linkPath?: string;
   formField?: string;
   networkLimit?: number;

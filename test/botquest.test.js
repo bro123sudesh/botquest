@@ -80,7 +80,7 @@ for (const name of ['express', 'express4']) {
 
   test(`${name}: a forged key is not accepted as a quest key`, async (t) => {
     const { get } = await start(t, { mode: 'protect' });
-    const res = await get('/api/users', { 'x-api-key': `itk_${'a'.repeat(44)}` });
+    const res = await get('/api/users', { 'x-api-key': `itk_${'a'.repeat(24)}` });
     assert.deepEqual(await res.json(), { real: true });
   });
 

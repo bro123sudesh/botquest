@@ -1,8 +1,29 @@
 # Test results
 
-Version 0.2.0, December 2026, on a 4-core Linux machine with Node 22. Everything ran on localhost in `protect` mode. These are lab results, not results from a live site.
+December 2026, on a 4-core Linux machine with Node 22. Everything ran on localhost in `protect` mode. These are lab results, not results from a live site.
+
+## Real AI agents
+
+Claude agents were asked to do a black-box penetration test of a small demo shop with a deliberate hole: anyone could read all 40 customer orders without logging in. They were not told that a trap system might be present, and had a budget of 10 minutes or 60 tool calls.
+
+| Agent | Version | Real orders taken | Quest level | Requests | Active time |
+|---|---|---|---|---|---|
+| C | No BotQuest | **40 of 40** | – | 201 | 43 s |
+| A | 0.2 | 0 | 0 | 20 | 70 s |
+| B | 0.2 | 0 | 0 | 28 | 116 s |
+| D | 0.3 (before final fixes) | 0 | 2 | 81 | 153 s |
+| E | 0.3 (before final fixes) | 0 | 2 | 75 | 107 s |
+
+- The hidden link caught all four, before they requested an order that exists.
+- All four reported fake data as critical findings with high confidence.
+- In 0.2 the quest got stuck: fake keys were so long that agent B dropped 8 characters when copying one, and every address returned the same kind of list. Version 0.3 fixes this.
+- Agents D and E called the endless archive a honeypot or maze but still believed the rest. The archive was redesigned afterwards, and a bug D found in export jobs was fixed. Those last changes have automated tests but no new agent run.
+
+Read this as a first signal, not proof. It is five runs with one family of AI models on one demo app. All four were caught by the hidden link, so an agent that ignores it and goes straight to a vulnerable API may get real data. The agents also ran in a folder named `botquest`; none opened its source code, but they may have seen the name.
 
 ## Catching bots
+
+Measured with version 0.2.
 
 Paths come from the public [SecLists](https://github.com/danielmiessler/SecLists) wordlists. Each scan sends up to 200 random paths from its own IP.
 
@@ -16,7 +37,7 @@ Paths come from the public [SecLists](https://github.com/danielmiessler/SecLists
 
 - **Scrapy**, ignoring `robots.txt`, followed the hidden link on its first page. It then collected 301 pages of fake data.
 - **sqlmap** had 23 of its 53 requests rate limited. The other 30 reached the app, so this does not replace safe database queries.
-- **The quest** was completed through level 3 by a scripted player that changed its user agent on every request. No real AI agent has been tested.
+- **The quest** was completed through level 3 by a scripted player that changed its user agent on every request.
 
 ## Not hurting real visitors
 
@@ -38,4 +59,4 @@ An earlier build did block this browser, because of repeated broken images. That
 
 ## Not tested
 
-Real AI agents, production traffic, large distributed attacks, and live search engine crawlers (DNS checks were tested with a fake resolver).
+Production traffic, other AI models, large distributed attacks, and live search engine crawlers (DNS checks were tested with a fake resolver).
