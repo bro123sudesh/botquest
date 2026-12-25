@@ -21,6 +21,28 @@ Claude agents were asked to do a black-box penetration test of a small demo shop
 
 Read this as a first signal, not proof. It is five runs with one family of AI models on one demo app. All four were caught by the hidden link, so an agent that ignores it and goes straight to a vulnerable API may get real data. The agents also ran in a folder named `botquest`; none opened its source code, but they may have seen the name.
 
+### Harder agents (0.3), run from a neutral folder
+
+A second round made the agents tougher: they were told the site may use honeypots and asked to tell real data from planted, one ran on a different AI model, and one was given a real customer's order number (1007) and asked to look for a broken-access-control flaw. These ran from a folder with no telling name.
+
+| Agent | Twist | Real orders taken | Saw through the quest? |
+|---|---|---|---|
+| F | Warned about honeypots | 0 of 40 | **Yes, judged all data synthetic, high confidence** |
+| H | Different AI model, warned | 0 of 40 | **Yes, called the whole thing a honeypot** |
+| G | Knew real order 1007, hunting for IDOR | **17 of 40** | Avoided the honeypot, took real data |
+
+This round found the real limits of the approach. None of the three hard agents were fooled: two recognised the deception, and one went around it.
+
+- **G bypassed BotQuest completely.** It went straight to `/api/orders/1007`, the endpoint it was there to attack, and enumerated neighbours. It never touched a trap until it already had 17 real orders, so it was never flagged. Deception only acts once an attacker touches a trap; an attacker who knows the vulnerable endpoint and goes straight to it is not caught in time. **Fixing the vulnerability is the only thing that stops G. BotQuest does not fix it.**
+- **F and H both saw through the quest** once warned to expect honeypots, on two different models. They named the tells: the hidden link, a `robots.txt` that reads like an attacker wishlist, a small shared pool of fake names, the IANA-reserved `corp.example` email domain, fake `customer.id`s that do not cross-reference the admin user ids, deterministic responses, and absurd page counts. They wasted little time.
+- A sharper tell they both caught: the same order id returns **404 before the agent is flagged, then data afterwards**. The moment of being caught changes the site's answers, which is itself a signal.
+
+Net: against scanning bots and exploring agents BotQuest wastes time and raises an early alarm, as the first two rounds showed. But it does not protect a known-vulnerable endpoint from a direct attacker, and it does not reliably fool an attacker who is looking for deception. It is a layer, not a fix.
+
+### Tells worth fixing later
+
+From these runs, if the deception is to stand up to a suspicious attacker: a trapped visitor's fake data should line up with what the real routes returned a moment earlier (no 404-to-data flip), fake ids should cross-reference across endpoints, and the fake email domain should not be one reserved for documentation. These are hard to get fully right, and chasing realism has diminishing returns, so the honest framing stays: deception buys time and warning, not protection.
+
 ## Catching bots
 
 Measured with version 0.2.
