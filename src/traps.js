@@ -1,22 +1,35 @@
 'use strict';
 
-// Paths a normal visitor has no reason to request.
-// `prefix: true` also matches anything that continues the path with "/" or ".".
+// Things a normal visitor has no reason to request from a Node app.
+// `name` is what people see in the report and use in `traps.disable`.
+const file = (...names) => new RegExp(`/(${names.join('|')})$`);
+const under = (name) => new RegExp(`^/${name}([/.]|$)`);
+
 const DEFAULT_TRAPS = [
-  { path: '/.env', prefix: true },
-  { path: '/.git', prefix: true },
-  { path: '/.aws', prefix: true },
-  { path: '/wp-admin', prefix: true },
-  { path: '/wp-login.php' },
-  { path: '/xmlrpc.php' },
-  { path: '/phpmyadmin', prefix: true },
-  { path: '/actuator/env' },
-  { path: '/backup.sql' },
-  { path: '/api/v1/internal/users' },
+  // Secret dotfiles, in any folder: /.env, /api/.env.old, /app/.git/config
+  ...['.env', '.git', '.aws', '.ssh', '.svn', '.hg', '.htpasswd', '.htaccess', '.npmrc', '.docker', '.bash_history']
+    .map((name) => ({ name: `/${name}`, test: new RegExp(`/\\${name}([^a-z0-9]|$)`) })),
+  { name: '/wp-admin', test: under('wp-admin') },
+  { name: '/wp-login.php', test: file('wp-login\\.php') },
+  { name: '/wp-config.php', test: /\/wp-config\.[^/]*$/ },
+  { name: '/xmlrpc.php', test: file('xmlrpc\\.php') },
+  { name: '/phpmyadmin', test: /^\/(phpmyadmin|pma|adminer)[^/]*(\/|$)/ },
+  { name: '/phpinfo.php', test: file('phpinfo\\.php') },
+  { name: '/cgi-bin', test: under('cgi-bin') },
+  { name: '/actuator/env', test: file('actuator/(env|heapdump|configprops)') },
+  { name: '/vendor/phpunit', test: /\/vendor\/phpunit\// },
+  { name: '/_ignition', test: under('_ignition') },
+  { name: '/server-status', test: file('server-status') },
+  { name: '/backup.sql', test: file('(backup|dump|database|db|users|mysql|site|www)\\.(sql|sqlite|mdb)(\\.(gz|zip|bz2))?') },
+  { name: '/id_rsa', test: file('id_(rsa|dsa|ecdsa|ed25519)') },
+  { name: '/api/v1/internal/users', test: /^\/api\/v1\/internal\/users$/ },
 ];
 
 // Weak evidence only: these can appear in honest input, so they never trigger the quest.
-const ATTACK_PATTERN = /\.\.[/\\]|\bunion\s+(all\s+)?select\b|<script\b|\/etc\/passwd|\$\{jndi:/i;
+const ATTACK_PATTERN = /\.\.[/\\]|\bunion\s+(all\s+)?select\b|<script\b|\/etc\/passwd|\$\{jndi:|\b(sleep|benchmark|extractvalue)\s*\(/i;
+
+// File types a Node app rarely serves. One missing file is nothing; many different ones are a scan.
+const PROBE = /\.(php\d?|aspx?|jspx?|cgi|cfm|bak|old|orig|save|swp|ini|conf|config|inc|log|sql|sqlite|mdb|tar|tgz|gz|bz2|rar|7z|pem|key|ya?ml)[^/]*$|~$|\/\.[^/]+/;
 
 function normalize(path) {
   let p = path;
@@ -27,7 +40,7 @@ function normalize(path) {
 
 function buildTraps({ disable = [], add = [] } = {}) {
   const off = new Set(disable.map(normalize));
-  const known = new Set(DEFAULT_TRAPS.map((t) => t.path));
+  const known = new Set(DEFAULT_TRAPS.map((t) => t.name));
   for (const p of off) {
     if (!known.has(p)) throw new Error(`botquest: cannot disable unknown trap "${p}"`);
   }
@@ -36,15 +49,18 @@ function buildTraps({ disable = [], add = [] } = {}) {
       throw new Error('botquest: added traps must be paths such as "/old-admin"');
     }
   }
-  return DEFAULT_TRAPS.filter((t) => !off.has(t.path))
-    .concat(add.map((p) => ({ path: normalize(p) })));
+  return DEFAULT_TRAPS.filter((t) => !off.has(t.name))
+    .concat(add.map((p) => ({ name: normalize(p), exact: true })));
 }
 
+/** `path` must already be normalized. */
 function matchTrap(traps, path) {
-  const p = normalize(path);
-  return traps.find((t) => p === t.path ||
-    (t.prefix && (p.startsWith(`${t.path}/`) || p.startsWith(`${t.path}.`))));
+  if (path.startsWith('/.well-known/')) return undefined;
+  return traps.find((t) => (t.exact ? path === t.name : t.test.test(path)));
 }
+
+/** `path` must already be normalized. */
+const looksLikeProbe = (path) => !path.startsWith('/.well-known/') && PROBE.test(path);
 
 function looksLikeAttack(url) {
   let u = url;
@@ -52,4 +68,4 @@ function looksLikeAttack(url) {
   return ATTACK_PATTERN.test(u);
 }
 
-module.exports = { buildTraps, matchTrap, looksLikeAttack, normalize };
+module.exports = { buildTraps, matchTrap, looksLikeAttack, looksLikeProbe, normalize };

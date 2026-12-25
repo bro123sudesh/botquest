@@ -1,0 +1,264 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const express = require('express');
+const { botquest, redisStore } = require('../src');
+
+async function start(t, options, setup = () => {}) {
+  const app = express();
+  app.set('trust proxy', true); // lets each test choose its client IP
+  const guard = botquest({ mode: 'protect', delayMs: 0, onError: () => {}, ...options });
+  app.use(guard);
+  setup(app, guard);
+  app.get('/api/users', (req, res) => res.json({ real: true }));
+  const server = await new Promise((ok) => { const s = app.listen(0, '127.0.0.1', () => ok(s)); });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { port } = server.address();
+  const get = (path, { ip = '192.0.2.1', ua = 'person', ...headers } = {}, init = {}) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { headers: { 'x-forwarded-for': ip, 'user-agent': ua, ...headers }, ...init });
+  const isReal = async (who) => (await (await get('/api/users', who)).text()) === '{"real":true}';
+  return { get, guard, isReal, port };
+}
+
+test('traps match in folders, with odd encodings and case', async (t) => {
+  const { get, isReal } = await start(t);
+  const paths = ['/api/.env', '/app/.git/config', '/%2eenv', '//.env', '/.ENV', '/.env.production',
+    '/.env/', '/wp-config.php.bak', '/phpMyAdmin-2.8.1/', '/db.sql.gz', '/.ssh/id_rsa'];
+  for (const [i, p] of paths.entries()) {
+    const ip = `198.51.100.${i}`;
+    await get(p, { ip });
+    assert.equal(await isReal({ ip }), false, p);
+  }
+});
+
+test('ordinary paths are not traps', async (t) => {
+  const { get, guard, isReal } = await start(t);
+  for (const p of ['/.well-known/security.txt', '/.well-known/acme-challenge/.env', '/environment', '/.github/readme',
+    '/blog/how-to-use-.env-files', '/users/ada@site.example', '/favicon.ico', '/wp', '/docs/sql', '/databases', '/admin']) {
+    await get(p);
+  }
+  assert.equal(guard.stats().trapHits, 0);
+  assert.equal(await isReal(), true);
+});
+
+test('eight different missing scanner files count as a scan; repeats do not', async (t) => {
+  const { get, isReal } = await start(t);
+  for (let i = 0; i < 8; i++) await get('/logo.old', { ip: '198.51.100.1' });
+  assert.equal(await isReal({ ip: '198.51.100.1' }), true);
+  for (let i = 0; i < 8; i++) await get(`/page${i}.php`, { ip: '198.51.100.2' });
+  assert.equal(await isReal({ ip: '198.51.100.2' }), false);
+  const embedded = { ip: '198.51.100.3', 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' };
+  for (let i = 0; i < 8; i++) await get(`/page${i}.php`, embedded);
+  assert.equal(await isReal({ ip: '198.51.100.3' }), true);
+});
+
+test('broken images and repeated missing pages never limit a real visitor', async (t) => {
+  const { get, isReal } = await start(t, { suspiciousLimit: 5 });
+  for (let i = 0; i < 80; i++) await get(`/img${i}.png`, { 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'image' });
+  for (let i = 0; i < 80; i++) await get('/missing-page');
+  assert.equal(await isReal(), true);
+});
+
+test('very fast visitors are limited, but pages with many images are not', async (t) => {
+  const { get, isReal } = await start(t, { busyLimit: 40 });
+  const image = { 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'image' };
+  for (let i = 0; i < 200; i++) assert.equal((await get('/api/users', image)).status, 200);
+  let real = 0;
+  for (let i = 0; i < 100; i++) if (await isReal({ ip: '198.51.100.7' })) real += 1;
+  assert.equal(real, 40);
+  await new Promise((ok) => setTimeout(ok, 20));
+  assert.equal(await isReal({ ip: '198.51.100.7' }), false);
+});
+
+test('an IP with several caught identities is limited, other IPs are not', async (t) => {
+  const { get, isReal } = await start(t, { networkLimit: 10 });
+  for (let i = 0; i < 3; i++) await get('/.env', { ua: `bot${i}` });
+  let real = 0;
+  for (let i = 0; i < 50; i++) if (await isReal({ ua: `fresh${i}` })) real += 1;
+  assert.ok(real <= 10, String(real));
+  assert.equal(await isReal({ ip: '203.0.113.9' }), true);
+});
+
+test('IPv6 addresses in one /64 are one visitor', async (t) => {
+  const { get, isReal } = await start(t);
+  await get('/.env', { ip: '2001:db8:1:2::1' });
+  assert.equal(await isReal({ ip: '2001:db8:1:2:ffff::9' }), false);
+  assert.equal(await isReal({ ip: '2001:db8:1:3::1' }), true);
+});
+
+test('the hidden link catches its own visitor, but a copied link does not catch others', async (t) => {
+  const { get, isReal } = await start(t, {}, (app, guard) => app.get('/', (q, r) => r.send(guard.link(q))));
+  const href = /href="([^"]+)"/.exec(await (await get('/')).text())[1];
+  const click = { 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'document' };
+  await get(href, { ip: '203.0.113.5', ...click });
+  assert.equal(await isReal({ ip: '203.0.113.5' }), true);
+  await get(href, click);
+  assert.equal(await isReal(), false);
+});
+
+test('the form trap swallows bot submissions only', async (t) => {
+  let saved = 0;
+  const { get, guard } = await start(t, {}, (app, g) =>
+    app.post('/contact', express.json(), g.checkForm(), (q, r) => { saved += 1; r.json({ ok: true }); }));
+  const post = (body) => get('/contact', { 'content-type': 'application/json' }, {
+    method: 'POST', body: JSON.stringify(body),
+    headers: { 'content-type': 'application/json', 'user-agent': 'person' },
+  });
+  assert.equal((await post({ name: 'Ada', contact_url: '' })).status, 200);
+  assert.equal((await post({ name: 'Bot', contact_url: 'http://spam.example' })).status, 200);
+  assert.equal(saved, 1);
+  assert.equal(guard.stats().formHits, 1);
+});
+
+test('search engines are verified by DNS, not by user agent', async (t) => {
+  const resolver = {
+    reverse: async (ip) => {
+      if (ip === '192.0.2.66') return ['crawl-1.googlebot.com'];
+      if (ip === '192.0.2.67') return ['crawl-1.googlebot.com']; // forged reverse DNS
+      if (ip === '192.0.2.68') throw Object.assign(new Error('down'), { code: 'ESERVFAIL' });
+      throw Object.assign(new Error('none'), { code: 'ENOTFOUND' });
+    },
+    lookup: async () => [{ address: '192.0.2.66' }],
+  };
+  const { get, isReal } = await start(t, { resolver, suspiciousLimit: 3 });
+  const as = (ip) => ({ ip, ua: 'Mozilla/5.0 (compatible; Googlebot/2.1)' });
+  await get('/.env', as('192.0.2.66'));
+  assert.equal(await isReal(as('192.0.2.66')), true, 'real crawler is never caught');
+  for (const [ip, expected] of [['192.0.2.67', 429], ['192.0.2.69', 429], ['192.0.2.68', 200]]) {
+    let last;
+    for (let i = 0; i < 5; i++) last = await get('/api/users', as(ip));
+    assert.equal(last.status, expected, ip);
+  }
+});
+
+test('decoys return your own fake data for caught bots', async (t) => {
+  const decoys = { '/api/orders/:id': ({ params, random }) => ({ id: params.id, total: random(100) }) };
+  const { get } = await start(t, { decoys });
+  assert.equal((await get('/api/orders/7')).status, 404);
+  await get('/.env');
+  const a = await (await get('/api/orders/7')).json();
+  assert.equal(a.id, '7');
+  assert.deepEqual(await (await get('/api/orders/7')).json(), a);
+});
+
+test('export jobs take time and cannot be forged', async (t) => {
+  const { get } = await start(t, { jobSeconds: 1, secret: 'a-secret-for-this-test' });
+  await get('/.env');
+  const { createKeys } = require('../src/keys');
+  const key = createKeys('a-secret-for-this-test').issue('00000000', 2);
+  const as = { 'x-api-key': key };
+  const { job } = await (await get('/internal/jobs/new', as)).json();
+  assert.equal((await (await get(job, as)).json()).state, 'running');
+  assert.equal((await get('/internal/jobs/1-aaaaaaaaaaaaaaaaaaaaaaaa', as)).status, 404);
+  await new Promise((ok) => setTimeout(ok, 2000));
+  assert.equal((await (await get(job, as)).json()).state, 'done');
+});
+
+function memoryStore() {
+  const data = new Map();
+  return { data, get: async (k) => data.get(k) ?? null, set: async (k, v) => { data.set(k, String(v)); } };
+}
+
+test('servers share caught bots through a store, without storing the IP', async (t) => {
+  const store = memoryStore();
+  const shared = { store, secret: 'the-same-secret-everywhere' };
+  const one = await start(t, shared);
+  const two = await start(t, shared);
+  await one.get('/.env');
+  assert.equal(await two.isReal(), false);
+  assert.equal(await two.isReal({ ip: '203.0.113.1' }), true);
+  assert.ok(![...store.data.keys()].join().includes('192.0.2.1'));
+});
+
+test('a broken or hanging store does not break or slow the app for long', async (t) => {
+  for (const store of [
+    { get: async () => { throw new Error('down'); }, set: async () => { throw new Error('down'); } },
+    { get: () => new Promise(() => {}), set: () => new Promise(() => {}) },
+  ]) {
+    const { isReal } = await start(t, { store, secret: 'the-same-secret-everywhere' });
+    const at = Date.now();
+    for (let i = 0; i < 20; i++) assert.equal(await isReal({ ip: `198.51.100.${i}` }), true);
+    assert.ok(Date.now() - at < 1000);
+  }
+});
+
+test('redisStore speaks both client dialects', async () => {
+  const sent = [];
+  const io = redisStore({ call: async (...a) => { sent.push(a); } });
+  const node = redisStore({ sendCommand: async (a) => { sent.push(a); } });
+  await io.set('k', 1, 60);
+  await node.set('k', 1, 60);
+  assert.deepEqual(sent[0], ['SET', 'botquest:k', '1', 'EX', '60']);
+  assert.deepEqual(sent[1], sent[0]);
+  assert.throws(() => redisStore({}));
+});
+
+test('log mode leaves every response unchanged', async (t) => {
+  const setup = (app) => {
+    app.get('/wp-admin', (q, r) => r.status(201).set('x-a', '1').send('mine'));
+    app.post('/echo', express.json(), (q, r) => r.json(q.body));
+  };
+  const guarded = await start(t, { mode: 'log', suspiciousLimit: 1 }, setup);
+  const plain = await start(t, { mode: 'log', allow: () => true }, setup);
+  const paths = ['/', '/.env', '/wp-admin', '/api/users', '/a.php', '/%E0%A4%A', '/x?q=<script>', '/internal/admin'];
+  for (let round = 0; round < 6; round++) {
+    for (const p of paths) {
+      const [a, b] = [await guarded.get(p), await plain.get(p)];
+      const shape = async (r) => [r.status, r.headers.get('x-a'), r.headers.get('content-type'), await r.text()];
+      const [x, y] = [await shape(a), await shape(b)];
+      if (p !== '/%E0%A4%A') assert.deepEqual(x, y, p); // Express prints a stack trace here
+      assert.equal(x[0], y[0], p);
+    }
+  }
+});
+
+test('random garbage never crashes the server or causes a 5xx', async (t) => {
+  const { port, isReal, guard } = await start(t);
+  const pieces = ['/.env', '%', '%00', '%2e', '..', '\\', '?', '&', '=', '//', 'x'.repeat(3000), 'itk_', 'a'.repeat(44),
+    '/internal/', 'jobs/', 'logs/', 'backup/', 'page=-1', 'page=1e99', 'page=NaN', '__proto__', 'constructor', '[', '%F0%9F%98%80'];
+  let seed = 7;
+  const pick = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 20 });
+  const one = () => new Promise((ok) => {
+    const path = `/${Array.from({ length: 1 + pick(5) }, () => pieces[pick(pieces.length)]).join('')}`;
+    const req = http.request({
+      port, agent, path, method: ['GET', 'HEAD', 'POST', 'OPTIONS', 'DELETE'][pick(5)],
+      headers: { 'x-api-key': pieces[pick(pieces.length)], 'x-forwarded-for': pieces[pick(pieces.length)].slice(0, 50) },
+    }, (res) => { res.resume(); res.on('end', () => ok(res.statusCode)); });
+    req.on('error', () => ok(0));
+    req.end();
+  });
+  for (let i = 0; i < 100; i++) {
+    for (const status of await Promise.all(Array.from({ length: 20 }, one))) assert.ok(status < 500, String(status));
+  }
+  agent.destroy();
+  assert.equal(await isReal({ ip: '203.0.113.77' }), true);
+  assert.ok(guard.stats().requests > 1000);
+});
+
+test('bots that hang up early free their delay slot', async (t) => {
+  const { port, get } = await start(t, { delayMs: 200, maxDelayed: 2 });
+  for (let i = 0; i < 10; i++) {
+    await new Promise((ok) => {
+      const s = net.connect(port, '127.0.0.1', () => {
+        s.write('GET /.env HTTP/1.1\r\nHost: x\r\n\r\n');
+        setTimeout(() => { s.destroy(); ok(); }, 15);
+      });
+    });
+  }
+  await new Promise((ok) => setTimeout(ok, 50));
+  const at = Date.now();
+  await get('/.env');
+  assert.ok(Date.now() - at >= 190);
+});
+
+test('memory stays bounded with many visitors', async (t) => {
+  const { get, guard } = await start(t, { maxVisitors: 100 });
+  for (let i = 0; i < 1500; i += 50) {
+    await Promise.all(Array.from({ length: 50 }, (_, j) => get('/.env', { ip: `198.18.${(i + j) >> 8}.${(i + j) & 255}` })));
+  }
+  assert.ok(guard.stats().scoreboard.length <= 50);
+  assert.equal(guard.stats().trapHits, 1500);
+});
