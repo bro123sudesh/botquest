@@ -44,7 +44,7 @@ class Recent extends Map {
 
 /** One home or server usually controls a whole IPv6 /64, so treat it as one address. */
 function network(ip) {
-  const address = ip.replace(/^::ffff:(?=\d+\.)/i, '').replace(/%.*$/, '');
+  const address = ip.replace(/^::ffff:(?=\d+\.)/i, '').split('%', 1)[0];
   if (!net.isIPv6(address)) return address;
   const [head, tail] = address.split('::');
   const left = head ? head.split(':') : [];

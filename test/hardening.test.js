@@ -274,7 +274,7 @@ test('log mode leaves every response unchanged', async (t) => {
 test('random garbage never crashes the server or causes a 5xx', async (t) => {
   const internal = [];
   const { port, isReal, guard } = await start(t, { onError: (e) => internal.push(e.stack) });
-  const dropped = {};
+  const dropped = [];
   const pieces = ['/.env', '%', '%00', '%2e', '..', '\\', '?', '&', '=', '//', 'x'.repeat(3000), 'itk_', 'a'.repeat(24),
     '/internal/', 'jobs/', 'logs/', 'backup/', 'page=-1', 'page=1e99', 'page=NaN', '__proto__', 'constructor', '[', '%F0%9F%98%80'];
   let seed = 7;
@@ -286,7 +286,7 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
       host: '127.0.0.1', port, agent, path, method: ['GET', 'HEAD', 'POST', 'OPTIONS', 'DELETE'][pick(5)],
       headers: { 'x-api-key': pieces[pick(pieces.length)], 'x-forwarded-for': pieces[pick(pieces.length)].slice(0, 50) },
     }, (res) => { res.resume(); res.on('end', () => ok(res.statusCode)); });
-    req.on('error', (e) => { dropped[e.message] = (dropped[e.message] || 0) + 1; ok(0); });
+    req.on('error', (e) => { dropped.push(e.message); ok(0); });
     req.end();
   });
   for (let i = 0; i < 100; i++) {
@@ -295,7 +295,7 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
   agent.destroy();
   assert.equal(await isReal({ ip: '203.0.113.77' }), true);
   assert.deepEqual(internal, []);
-  assert.deepEqual(dropped, {});
+  assert.deepEqual(dropped, []);
   assert.equal(guard.stats().requests, 2001);
 });
 
