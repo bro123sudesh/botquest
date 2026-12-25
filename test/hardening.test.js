@@ -409,3 +409,27 @@ test('rejects bad id limits', () => {
   assert.throws(() => botquest({ idLimits: { '/api/orders/:id': 0 } }));
   assert.throws(() => botquest().owner());
 });
+
+test('password guessing is stopped, but a normal login is not', async (t) => {
+  const { port, guard } = await start(t, { loginPaths: ['/api/login'] }, (app) =>
+    app.post('/api/login', express.json(), (q, r) => (q.body.p === 'right' ? r.json({ ok: true }) : r.status(401).json({ error: 'bad' }))));
+  const login = async (p, ip, ua = 'person') => (await fetch(`http://127.0.0.1:${port}/api/login`, {
+    method: 'POST', body: JSON.stringify({ p }),
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, 'user-agent': ua },
+  })).status;
+  const tried = async (n, ip, ua) => (await Promise.all(Array.from({ length: n }, (_, i) => login('wrong', ip, ua(i))))).filter((s) => s === 401).length;
+  assert.equal(await tried(100, '198.51.100.1', () => 'x'), 10);
+  assert.equal(await tried(100, '198.51.100.2', (i) => `x${i}`), 30);
+  for (let i = 0; i < 25; i++) assert.equal(await login('right', '198.51.100.3'), 200);
+  assert.equal(await login('wrong', '198.51.100.4'), 401);
+  assert.equal(await login('right', '198.51.100.4'), 200);
+  assert.equal(guard.stats().quested, 0);
+});
+
+test('changing the user agent does not help a path guesser on one IP', async (t) => {
+  const { get, isReal } = await start(t, { networkLimit: 90 });
+  let answered = 0;
+  for (let i = 0; i < 300; i++) if ((await get(`/api/guess${i}`, { ua: `x${i}` })).status === 404) answered += 1;
+  assert.ok(answered <= 90, String(answered));
+  assert.equal(await isReal({ ip: '203.0.113.4' }), true);
+});

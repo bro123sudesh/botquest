@@ -26,6 +26,8 @@ export interface BotQuestOptions {
   decoys?: Record<string, (ctx: DecoyContext) => unknown>;
   /** Private routes and how many different records one visitor may read in 10 minutes. */
   idLimits?: Record<string, number>;
+  /** Login routes: 10 failed POSTs per visitor and 30 per IP in 10 minutes. */
+  loginPaths?: string[];
   store?: BotQuestStore;
   searchEngines?: boolean;
   resolver?: {

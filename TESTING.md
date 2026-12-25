@@ -62,6 +62,33 @@ The 404-to-data flip below was fixed in 0.4: a path that was missing before a vi
 
 From these runs, if the deception is to stand up to a suspicious attacker: a trapped visitor's fake data should line up with what the real routes returned a moment earlier (no 404-to-data flip), fake ids should cross-reference across endpoints, and the fake email domain should not be one reserved for documentation. These are hard to get fully right, and chasing realism has diminishing returns, so the honest framing stays: deception buys time and warning, not protection.
 
+## API guessing, bots and random tests (0.5)
+
+Scripts attacked a small demo API with products, orders (`owner()`), invoices (`idLimits` of 5) and a login (`loginPaths`).
+
+**Guessing endpoints.** Each run tries up to 1,000 words from a SecLists API wordlist, 20 runs each.
+
+| Wordlist | Real endpoints found without BotQuest | With BotQuest | With, new user agent every request |
+|---|---|---|---|
+| `api-endpoints.txt` | 2.0 | 0.15 | 0.9 |
+| `objects.txt` | 2.0 to 2.4 | 0.05 | 0.25 |
+
+Every run was rate limited, after about 31 requests, or 121 when the user agent changed. Limits are per minute, and these runs took less than that, so a patient guesser still finds more over time. Hiding an endpoint is not protection.
+
+**Bots.**
+
+| Bot | Got through |
+|---|---|
+| Reads 300 orders, with one IP or a new IP every time | 0 |
+| Reads 500 invoices from one IP | 5, or 15 when changing user agent |
+| Reads 500 invoices from 20 IPs | 100 |
+| Reads 500 invoices with a new IP every time | **500** (use `owner()`) |
+| Guesses 500 passwords from one IP | 10, or 30 when changing user agent (500 before 0.5) |
+| Reads 200 public products slowly enough | 200, public data is not blocked |
+| Sends 200 attack strings to a search route | 30 |
+
+**Random tests.** Ten runs with different seeds sent 105,000 mixed requests from normal users and bots. There were no crashes, 5xx answers or leaked orders, no visitor went over the invoice limit, and no normal user was blocked.
+
 ## Catching bots
 
 Measured with version 0.2.

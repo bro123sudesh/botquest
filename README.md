@@ -76,6 +76,14 @@ botquest({ idLimits: { '/api/orders/:id': 5 } });
 
 One visitor can read 5 different orders in 10 minutes, and one IP can read 15. The next one gets the visitor caught. Pick a number above what a real customer needs, and do not use it on public pages such as products. It reduces a leak but does not close it. Add a matching decoy so the fake records look like yours.
 
+**Login limits.** Slow down password guessing:
+
+```js
+botquest({ loginPaths: ['/api/login'] });
+```
+
+This allows 10 failed logins per visitor and 30 per IP in 10 minutes. Successful logins do not count. It expects a failed login to answer with a 4xx status. It does not stop guessing spread over many IPs, so also limit failures per account in your own code.
+
 The report lists routes that gave many different records to visitors without a login, so you can find the ones that need this.
 
 ## Extra traps
@@ -135,6 +143,7 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 | `secret` | random | Signs fake keys. Set your own (16+ characters) to recognise keys after a restart or on several servers |
 | `traps.disable` | `[]` | Built-in traps to turn off, e.g. `['/wp-admin']` |
 | `idLimits` | none | Different records one visitor may read in 10 minutes, per private route |
+| `loginPaths` | none | Login routes to protect from password guessing |
 | `decoys` | none | Your own fake responses, see above |
 | `store` | memory | Shares caught bots between servers, see above |
 | `searchEngines` | `true` | Verify search engines by DNS |

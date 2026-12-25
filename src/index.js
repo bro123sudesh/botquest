@@ -21,6 +21,8 @@ const ID_WINDOW = 10 * MINUTE;
 const NETWORK_IDS = 3; // one IP may read this many times the ids one visitor may
 const MAX_DENIED = 3; // other people's records requested before the visitor is caught
 const EXPOSED = 5; // different records served without a login before the report warns
+const LOGIN_TRIES = 10; // failed logins per visitor in 10 minutes
+const NETWORK_TRIES = 30; // and per IP
 const BAD_NETWORK = 3; // caught identities on one IP before the whole IP is limited
 const STORE_CHECK = 5000; // how often a visitor is looked up in the shared store
 
@@ -69,6 +71,7 @@ function botquest(options = {}) {
     traps: trapOptions,
     decoys,
     idLimits,
+    loginPaths = [],
     store: rawStore,
     searchEngines = true,
     resolver,
@@ -100,6 +103,7 @@ function botquest(options = {}) {
 
   const traps = buildTraps(trapOptions);
   const idRule = buildIdRules(idLimits);
+  const logins = new Set(loginPaths.map(normalize));
   const keys = createKeys(secret);
   const store = rawStore && safeStore(rawStore, onError);
   const crawler = createCrawlerCheck(new Recent(1000), resolver);
@@ -129,7 +133,20 @@ function botquest(options = {}) {
   const visitorFor = (id) => visitors.touch(id, () => ({
     ...newCounter(), flaggedUntil: 0, weak: 0, weakAt: Date.now(), served: null, missing: null, missingAt: 0, probes: 0, checkedAt: 0,
   }));
-  const networkFor = (ip) => networks.touch(network(ip), () => ({ ...newCounter(), caught: 0, caughtAt: 0 }));
+  const networkFor = (ip) => networks.touch(network(ip), () => ({ ...newCounter(), caught: 0, caughtAt: 0, weak: 0, weakAt: Date.now() }));
+
+  /** Counts a login attempt up front, so many at once cannot slip through. Success gives it back. */
+  function mayLogin(readers, res, now) {
+    for (const [reader] of readers) {
+      if (!reader.tries || now - reader.triesAt > ID_WINDOW) { reader.tries = 0; reader.triesAt = now; }
+    }
+    if (readers.some(([reader, limit]) => reader.tries >= limit)) return false;
+    for (const [reader] of readers) reader.tries += 1;
+    res.once('finish', () => {
+      if (res.statusCode < 400) for (const [reader] of readers) reader.tries = Math.max(0, reader.tries - 1);
+    });
+    return true;
+  }
 
   /** Remembers which ids were read. Returns false when a new id would go over the limit. */
   function mayRead(reader, rule, path, limit, now) {
@@ -281,8 +298,12 @@ function botquest(options = {}) {
 
     // Several caught identities on one IP: probably one bot changing its user agent.
     const badNetwork = origin.caught >= BAD_NETWORK && now - origin.caughtAt < flagMinutes * MINUTE;
-    if ((weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
-        (badNetwork && origin.count > networkLimit)) {
+    // Many failures on one IP under different names: the same, but people may share the IP.
+    const noisyNetwork = weakScore(origin, now) >= SUSPICIOUS * 3;
+    const tooManyLogins = req.method === 'POST' && logins.has(clean) &&
+      !mayLogin([[visitor, LOGIN_TRIES], [origin, NETWORK_TRIES]], res, now);
+    if (tooManyLogins || (weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
+        ((badNetwork || noisyNetwork) && origin.count > networkLimit)) {
       totals.limited += 1;
       if (mode === 'protect') return 'limit';
     }
@@ -298,7 +319,10 @@ function botquest(options = {}) {
           if (records.size < 100) records.add(clean);
         }
       }
-      if (status === 401 || status === 403) weakScore(visitor, Date.now(), 5);
+      if (status === 401 || status === 403) {
+        weakScore(visitor, Date.now(), 5);
+        weakScore(origin, Date.now(), 5);
+      }
       // A broken image on a page is not the visitor's doing, and repeats prove nothing.
       if (status !== 404 || !meant) return;
       if (!visitor.missing || now - visitor.missingAt > SCAN_WINDOW) {
@@ -310,6 +334,7 @@ function botquest(options = {}) {
       if (visitor.missing.has(name) || visitor.missing.size >= MAX_MISSING) return;
       visitor.missing.add(name);
       weakScore(visitor, Date.now(), 2);
+      weakScore(origin, Date.now(), 2);
       if (looksLikeProbe(clean)) visitor.probes += 1;
       if (visitor.probes >= SCAN_SIZE) {
         visitor.probes = 0;
