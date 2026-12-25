@@ -1,0 +1,13 @@
+{
+  "name": "botquest",
+  "version": "0.1.0",
+  "description": "Express middleware that traps bots and AI agents in an endless fake hacking quest.",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "files": ["src"],
+  "scripts": { "test": "node --test test/*.test.js", "example": "node example/app.js" },
+  "keywords": ["express", "middleware", "bot", "honeypot", "tarpit", "deception", "security", "ai-agents"],
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "devDependencies": { "express": "^5.0.0", "express4": "npm:express@^4.19.0" }
+}
