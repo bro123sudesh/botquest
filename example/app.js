@@ -17,4 +17,5 @@ app.get('/robots.txt', (req, res) => res.type('text').send(guard.robots()));
 app.get('/', (req, res) => res.send('Hello, human!'));
 app.get('/api/users', (req, res) => res.json([{ id: 1, name: 'Real user' }]));
 
-app.listen(3000, () => console.log('http://localhost:3000'));
+if (require.main === module) app.listen(3000, () => console.log('http://localhost:3000'));
+module.exports = app;

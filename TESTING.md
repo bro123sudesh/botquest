@@ -102,6 +102,20 @@ The same attacks again, 500 requests each, ten at a time:
 
 ID limits alone still cannot stop a bot with many IPs. Trying one common password on many different accounts from many IPs is not stopped either. Three more random runs, 31,500 requests, found no problems.
 
+### Four servers and password spraying (0.7)
+
+Four servers shared one real Redis. The bot sent each request to the next server:
+
+| Attack | 0.6 | 0.7 | 0.7 with a human check |
+|---|---|---|---|
+| 200 private records, one IP, new user agent | 20 | **5** | 5 |
+| 200 passwords, one IP, new user agent | 40 | **10** | not measured (spraying alarm already on) |
+| One password on 600 accounts, new IP every time | 600 | 600, with an alert | **104** |
+
+The bot in the last column could not solve the check. One that pays people to solve it would get further. A Chromium browser solved the check and got back to its page, but with a stand-in for Cloudflare's script: the real Turnstile service was not reachable from the test machine. Slack and Discord alerts were also tested without contacting them.
+
+The earlier attacks gave the same results as in 0.6, three more random runs (31,500 requests) found no problems, and speed did not change measurably.
+
 ## Catching bots
 
 Measured with version 0.2.
@@ -140,4 +154,4 @@ An earlier build did block this browser, because of repeated broken images. That
 
 ## Not tested
 
-Production traffic, other AI models, large distributed attacks, and live search engine crawlers (DNS checks were tested with a fake resolver).
+Production traffic, the real Turnstile, Slack and Discord services, a review by an independent security expert, other AI models, large distributed attacks, and live search engine crawlers (DNS checks were tested with a fake resolver).

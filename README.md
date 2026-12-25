@@ -42,6 +42,22 @@ app.use(guard);
 
 If your app is behind Nginx, Cloudflare or another proxy, set Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) correctly. Otherwise all visitors seem to share one IP.
 
+## Find unprotected routes
+
+```bash
+npx botquest audit app.js
+```
+
+It lists routes such as `/api/orders/:id` that have no ownership check, logins without a limit, and routes that sound internal. The file must export the Express app and should call `listen` only when it is run directly. It gets loaded, so its startup code runs: use test settings.
+
+It ends with an error when it finds a high risk, so you can run it in CI. Mark routes that are meant to be public:
+
+```bash
+npx botquest audit app.js --public /products/:id
+```
+
+It finds missing BotQuest checks. It does not see checks you wrote yourself, and it cannot tell whether a check is correct. You can also call `guard.audit(app)`; on Express 5 that cannot see the paths routers are mounted on, so prefer the command.
+
 ## What happens to a visitor
 
 | Evidence | Result in `protect` mode |
@@ -93,9 +109,43 @@ app.post('/api/login', express.json(), guard.login((req) => req.body.email), log
 
 After 5 failed logins in 10 minutes, the account answers 429 to new places, even for the right password. An IP that logged in to the account before has its own count, so attackers cannot lock the owner out there. Also set `loginPaths: ['/api/login']`, which allows 5 failures per visitor and 10 per IP across all accounts. Failed logins must answer with a 4xx status. Change the numbers with `loginTries: { visitor, network, account }`.
 
-All these counts are kept per server, and a restart clears them.
+Without Redis, these counts are kept per server and a restart clears them. See [Several servers](#several-servers).
+
+**Password spraying.** A bot may try one common password on many accounts, each from another IP. When failed logins on the `loginPaths` pass `sprayLimit` (100 in 10 minutes), BotQuest raises an alert, and every login needs the human check below if you set one up. Set the limit well above your normal number of failed logins.
 
 The report lists routes that gave many different records to visitors without a login, so you can find the ones that need this.
+
+## Human check
+
+Without this, suspicious visitors get a 429. With it, they can prove they are a person and continue. It uses [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/), and your site does not have to be on Cloudflare:
+
+```js
+const { botquest, turnstile } = require('botquest');
+
+botquest({
+  challenge: turnstile({ siteKey: process.env.TURNSTILE_SITE_KEY, secretKey: process.env.TURNSTILE_SECRET_KEY }),
+});
+```
+
+Someone who passes gets a signed cookie for 60 minutes, tied to their IP and browser. It does not lift traps, ID limits or login limits. The visitor's IP is sent to Cloudflare. If Cloudflare is down, nobody can pass the check.
+
+Page requests see the check itself. Other requests get a 429 with `{"error":"check_required","check":"/__botquest/check"}`; your frontend can send the person there with `?to=/login`. Programs that use your API cannot solve it, so add trusted ones to `allow`.
+
+## Alerts and history
+
+```js
+const { botquest, webhook, fileHistory } = require('botquest');
+
+const guard = botquest({
+  alerts: webhook(process.env.ALERT_WEBHOOK),        // Slack, Discord, or any https address
+  history: fileHistory('./data/botquest.json'),      // keeps the report after a restart
+  secret: process.env.BOTQUEST_SECRET,
+});
+```
+
+The first alert is sent at once, and later ones are summed up every 5 minutes. For email, pass your own function: `alerts: (text) => sendMail(text)`. An alert about one bot contains its IP.
+
+History is saved every minute; call `await guard.flush()` before your app stops to save the last one. Use one file per server and keep it out of public folders and Git. IP addresses are removed after 7 days without a visit, and everything else after 30.
 
 ## Extra traps
 
@@ -132,7 +182,7 @@ Only caught bots see decoys. Never return real data from one.
 
 ## Several servers
 
-Share caught bots through Redis. Both `redis` and `ioredis` clients work:
+Share caught bots, ID limits and login limits through Redis. Both `redis` and `ioredis` clients work:
 
 ```js
 const { botquest, redisStore } = require('botquest');
@@ -140,7 +190,7 @@ const { botquest, redisStore } = require('botquest');
 app.use(botquest({ store: redisStore(client), secret: process.env.BOTQUEST_SECRET }));
 ```
 
-Use the same `secret` everywhere. If Redis is down, your app keeps working and each server uses its own memory. Reports stay separate for each server.
+Use the same `secret` everywhere. If Redis is down, your app keeps working and each server uses its own counts. Redis stores only hashes, not IPs, accounts or addresses, and every entry expires. Reports stay separate for each server.
 
 ## Search engines
 
@@ -157,7 +207,14 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 | `loginPaths` | none | Login routes to protect from password guessing |
 | `loginTries` | `{ visitor: 5, network: 10, account: 5 }` | Failed logins allowed in 10 minutes |
 | `decoys` | none | Your own fake responses, see above |
-| `store` | memory | Shares caught bots between servers, see above |
+| `sprayLimit` | `100` | Failed logins on the whole site in 10 minutes that count as an attack |
+| `challenge` | none | Human check for suspicious visitors, see above |
+| `passMinutes` | `60` | How long a passed human check lasts |
+| `alerts` | none | `(text) => {}` or `webhook(url)` |
+| `alertMinutes` | `5` | Least time between two alerts |
+| `history` | none | Keeps the report after a restart, e.g. `fileHistory(file)` |
+| `keepDays` / `ipDays` | `30` / `7` | Days until old bots, and their IPs, are removed |
+| `store` | memory | Shares caught bots and limits between servers, see above |
 | `searchEngines` | `true` | Verify search engines by DNS |
 | `open` | `robots.txt`, `favicon.ico`, `sitemap.xml` | Harmless public paths that stay real for caught bots, e.g. `['/', '/robots.txt']`. Never list a path with private data |
 | `linkPath` | `'/internal-archive'` | Path of the hidden link |
@@ -184,10 +241,11 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 - This is one layer. You still need authentication, permission checks, input validation and login rate limits.
 - It cannot stop a large DDoS attack. Use a CDN or firewall for that.
 - Simple scanners will not play the quest, and a careful agent may recognise it.
-- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Traps never see them. In testing, an agent that knew a real URL read 17 private orders this way. Use `guard.owner()` or `guard.signed()` on every private route; `idLimits` only makes the leak smaller, and counts are per server.
+- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Traps never see them. In testing, an agent that knew a real URL read 17 private orders this way. Use `guard.owner()` or `guard.signed()` on every private route; `idLimits` only makes the leak smaller.
 - **A suspicious attacker may recognise the quest.** When AI agents were warned that honeypots might be present, they identified the fake world and did not waste much time in it.
 - **A bot that uses a new IP for every request is not stopped** unless each request is itself a trap or uses a fake key.
-- Reports are kept in memory, so a restart clears them. Without Redis, so are caught bots.
+- Password spraying is slowed, not stopped: tries below `sprayLimit` get through. Offer two-step login to your users.
+- Without `history`, a restart clears the report. Without Redis, it also clears caught bots and limits.
 - People who share an IP and have the same browser version count as one visitor, and everyone on an IP with several caught bots shares a lower limit. Pass your own `key` if that is a problem.
 - The middleware sees only requests that reach it. Mount it before `express.static` and your routes.
 
@@ -200,5 +258,9 @@ npm install
 ```bash
 npm test
 ```
+
+The Redis tests run when `REDIS_URL` points to a test server.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
 
 MIT licensed.
