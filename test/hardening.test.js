@@ -226,7 +226,7 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
   const one = () => new Promise((ok) => {
     const path = `/${Array.from({ length: 1 + pick(5) }, () => pieces[pick(pieces.length)]).join('')}`;
     const req = http.request({
-      port, agent, path, method: ['GET', 'HEAD', 'POST', 'OPTIONS', 'DELETE'][pick(5)],
+      host: '127.0.0.1', port, agent, path, method: ['GET', 'HEAD', 'POST', 'OPTIONS', 'DELETE'][pick(5)],
       headers: { 'x-api-key': pieces[pick(pieces.length)], 'x-forwarded-for': pieces[pick(pieces.length)].slice(0, 50) },
     }, (res) => { res.resume(); res.on('end', () => ok(res.statusCode)); });
     req.on('error', (e) => { dropped[e.message] = (dropped[e.message] || 0) + 1; ok(0); });
