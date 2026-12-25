@@ -24,6 +24,8 @@ export interface BotQuestOptions {
   secret?: string;
   traps?: { disable?: string[]; add?: string[] };
   decoys?: Record<string, (ctx: DecoyContext) => unknown>;
+  /** Private routes and how many different records one visitor may read in 10 minutes. */
+  idLimits?: Record<string, number>;
   store?: BotQuestStore;
   searchEngines?: boolean;
   resolver?: {
@@ -53,6 +55,8 @@ export interface BotQuestStats {
   requests: number;
   trapHits: number;
   formHits: number;
+  denied: number;
+  exposed: { route: string; records: number }[];
   reasons: Record<string, number>;
   quested: number;
   limited: number;
@@ -66,6 +70,7 @@ export interface BotQuestMiddleware {
   stats(): BotQuestStats;
   report(options: { password: string }): (req: IncomingMessage, res: ServerResponse) => void;
   robots(): string;
+  owner(check: (req: any) => boolean | Promise<boolean>): (req: any, res: any, next: (err?: any) => void) => Promise<void>;
   link(req: any): string;
   field(): string;
   checkForm(): (req: any, res: any, next: (err?: any) => void) => void;

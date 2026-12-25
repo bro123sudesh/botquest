@@ -53,6 +53,31 @@ If your app is behind Nginx, Cloudflare or another proxy, set Express's [`trust 
 
 Visitors are identified by IP and user agent together. An IPv6 `/64` counts as one address. Fake keys are signed, so a bot that changes its IP is recognised as soon as it uses one. Requests caused by another website, or by a trap link someone posted on yours, do not get the visitor flagged.
 
+## Protect private records
+
+Traps cannot stop someone who goes straight to `/api/orders/1007` and then tries 1008. Two features can.
+
+**Ownership check.** This is the real fix. Put it on the route, after your login middleware:
+
+```js
+app.get('/api/orders/:id', requireLogin, guard.owner(async (req) => {
+  const order = await db.orders.find(req.params.id);
+  return order?.userId === req.user.id;
+}), showOrder);
+```
+
+Anyone else gets a 404, whether the record exists or not. After three refused records the visitor counts as caught. Unlike everything else here, `owner()` is **enforced in `log` mode too**, and an error in your check means "no".
+
+**ID limits.** A safety net for routes you have not fixed yet:
+
+```js
+botquest({ idLimits: { '/api/orders/:id': 5 } });
+```
+
+One visitor can read 5 different orders in 10 minutes, and one IP can read 15. The next one gets the visitor caught. Pick a number above what a real customer needs, and do not use it on public pages such as products. It reduces a leak but does not close it. Add a matching decoy so the fake records look like yours.
+
+The report lists routes that gave many different records to visitors without a login, so you can find the ones that need this.
+
 ## Extra traps
 
 **Hidden link.** Add it to your HTML pages to catch crawlers that follow every link:
@@ -109,6 +134,7 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 | `mode` | `'log'` | `'log'` or `'protect'` |
 | `secret` | random | Signs fake keys. Set your own (16+ characters) to recognise keys after a restart or on several servers |
 | `traps.disable` | `[]` | Built-in traps to turn off, e.g. `['/wp-admin']` |
+| `idLimits` | none | Different records one visitor may read in 10 minutes, per private route |
 | `decoys` | none | Your own fake responses, see above |
 | `store` | memory | Shares caught bots between servers, see above |
 | `searchEngines` | `true` | Verify search engines by DNS |
@@ -137,7 +163,7 @@ Visitors that claim to be Google, Bing, Apple or Yandex are checked by DNS. Real
 - This is one layer. You still need authentication, permission checks, input validation and login rate limits.
 - It cannot stop a large DDoS attack. Use a CDN or firewall for that.
 - Simple scanners will not play the quest, and a careful agent may recognise it.
-- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Deception only acts once a visitor touches a trap. In testing, an agent that knew a real URL and went directly to it was never flagged and read real data. Fix the vulnerability; BotQuest does not.
+- **An attacker who goes straight to a vulnerable endpoint is not stopped.** Traps never see them. In testing, an agent that knew a real URL read 17 private orders this way. Use `guard.owner()` on every private route; `idLimits` only makes the leak smaller, and counts are per server.
 - **A suspicious attacker may recognise the quest.** When AI agents were warned that honeypots might be present, they identified the fake world and did not waste much time in it.
 - **A bot that uses a new IP for every request is not stopped** unless each request is itself a trap or uses a fake key.
 - Reports are kept in memory, so a restart clears them. Without Redis, so are caught bots.

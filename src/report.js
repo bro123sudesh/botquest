@@ -19,11 +19,13 @@ function html(s) {
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid #8886;overflow-wrap:anywhere}</style>
 <h1>BotQuest</h1><p>Mode: <b>${esc(s.mode)}</b>. ${s.requests} requests, ${s.trapHits} trap hits,
 ${s.quested} ${s.mode === 'log' ? 'would have been' : 'were'} sent to the quest,
-${s.formHits} form traps, ${s.limited} ${s.mode === 'log' ? 'would have been' : 'were'} rate limited.</p>
+${s.formHits} form traps, ${s.denied} requests for other people's records refused, ${s.limited} ${s.mode === 'log' ? 'would have been' : 'were'} rate limited.</p>
 <h2>Scoreboard</h2>${table(['Bot', 'Level', 'Time wasted', 'Requests', 'Last IP', 'User agent'],
     s.scoreboard.map((b) => [b.id, b.level, duration(b.wastedMs), b.requests, b.ip, b.userAgent]))}
 <h2>Why visitors were caught</h2>${table(['Reason', 'Times'], Object.entries(s.reasons))}
 <h2>Traps</h2>${table(['Trap', 'Hits'], Object.entries(s.traps))}
+<h2>Possibly exposed records</h2><p>These routes gave many different records to visitors without a login. Fine for public pages such as products; a security hole for orders or users.</p>
+${table(['Route', 'Records'], s.exposed.map((e) => [e.route, e.records]))}
 <h2>Possible route conflicts</h2><p>Your app answered these trap paths itself. Disable any that are real routes.</p>
 ${table(['Trap'], s.conflicts.map((c) => [c]))}`;
 }

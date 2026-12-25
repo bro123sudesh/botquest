@@ -39,7 +39,26 @@ This round found the real limits of the approach. None of the three hard agents 
 
 Net: against scanning bots and exploring agents BotQuest wastes time and raises an early alarm, as the first two rounds showed. But it does not protect a known-vulnerable endpoint from a direct attacker, and it does not reliably fool an attacker who is looking for deception. It is a layer, not a fix.
 
+### Stopping agent G (0.4)
+
+Version 0.4 adds `idLimits` and `guard.owner()`. Agent G's 41 recorded requests were replayed, in order, against three setups of the same shop:
+
+| Setup | Real orders taken |
+|---|---|
+| Traps only, as before | 17 |
+| `idLimits` of 5 | 2 (its own and one other) |
+| `guard.owner()` | **0** |
+
+This is a replay, not a new agent, so it does not adapt. The limits that hold for any attacker are in the automated tests, which request all 40 orders at once:
+
+- `idLimits` of 5 lets one visitor read at most 5, and one IP at most 15 when it changes its user agent. An attacker with many IPs gets that much from each.
+- `guard.owner()` gives out none, even with a new IP for every request.
+
+In the demo shop nobody could log in, so `owner()` refused everyone there. The automated tests also check that a real owner still gets their own record.
+
 ### Tells worth fixing later
+
+The 404-to-data flip below was fixed in 0.4: a path that was missing before a visitor was caught stays missing, and records they already received stay the same.
 
 From these runs, if the deception is to stand up to a suspicious attacker: a trapped visitor's fake data should line up with what the real routes returned a moment earlier (no 404-to-data flip), fake ids should cross-reference across endpoints, and the fake email domain should not be one reserved for documentation. These are hard to get fully right, and chasing realism has diminishing returns, so the honest framing stays: deception buys time and warning, not protection.
 
