@@ -1,13 +1,23 @@
 'use strict';
 const crypto = require('node:crypto');
-const { buildTraps, matchTrap, looksLikeAttack } = require('./traps');
+const net = require('node:net');
+const { buildTraps, matchTrap, looksLikeAttack, looksLikeProbe, normalize } = require('./traps');
 const { createKeys } = require('./keys');
 const { createQuest } = require('./quest');
 const { createReport } = require('./report');
+const { createCrawlerCheck } = require('./crawlers');
+const { redisStore, safeStore } = require('./store');
 
 const MINUTE = 60_000;
 const SUSPICIOUS = 50; // weak score at which rate limiting starts
+const PENALTY = SUSPICIOUS + 10; // suspicious for about a minute
+const ASSET_WEIGHT = 0.1; // one page can load dozens of images and scripts
 const IDLE_GAP = 5 * MINUTE; // longer silences do not count as wasted time
+const SCAN_SIZE = 8; // different missing scanner files that count as a scan
+const SCAN_WINDOW = 10 * MINUTE;
+const MAX_MISSING = 100; // missing paths remembered per visitor
+const BAD_NETWORK = 3; // caught identities on one IP before the whole IP is limited
+const STORE_CHECK = 5000; // how often a visitor is looked up in the shared store
 
 /** Map that forgets the least recently used entry, so attackers cannot fill memory. */
 class Recent extends Map {
@@ -21,15 +31,29 @@ class Recent extends Map {
   }
 }
 
+/** One home or server usually controls a whole IPv6 /64, so treat it as one address. */
+function network(ip) {
+  const address = ip.replace(/^::ffff:(?=\d+\.)/i, '').replace(/%.*$/, '');
+  if (!net.isIPv6(address)) return address;
+  const [head, tail] = address.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const full = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return `${full.slice(0, 4).map((g) => Number.parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
 /**
- * Another website can make a visitor's browser request a trap (for example with an <img>).
- * Browsers label those requests, and prefetches, so they do not get the visitor flagged.
+ * Could someone else have caused this request? Another website can make a browser load a
+ * trap, and a visitor can click a trap link someone posted on this site. Browsers label
+ * those requests, so they do not get the visitor flagged.
  */
-function deliberate(req) {
+function deliberate(req, ownLink) {
   const h = req.headers;
   if (h['sec-purpose'] || h.purpose === 'prefetch') return false;
-  if (['cross-site', 'same-site'].includes(h['sec-fetch-site'])) return false;
+  const site = h['sec-fetch-site'];
   const dest = h['sec-fetch-dest'];
+  if (site === 'cross-site' || site === 'same-site') return false;
+  if (site === 'same-origin' && dest === 'document') return ownLink;
   return !dest || dest === 'document' || dest === 'empty';
 }
 
@@ -38,12 +62,21 @@ function botquest(options = {}) {
     mode = 'log',
     secret = crypto.randomBytes(32).toString('hex'),
     traps: trapOptions,
+    decoys,
+    store: rawStore,
+    searchEngines = true,
+    resolver,
     allow = () => false,
-    key: visitorKey = (req) => `${req.ip || req.socket.remoteAddress}|${req.headers['user-agent'] || ''}`,
+    ip: clientIp = (req) => req.ip || req.socket.remoteAddress || '',
+    key: visitorKey = (req) => `${network(clientIp(req))}|${req.headers['user-agent'] || ''}`,
+    linkPath = '/internal-archive',
+    formField = 'contact_url',
     flagMinutes = 60,
     suspiciousLimit = 30,
+    networkLimit = 120,
     busyLimit = 300,
     delayMs = 500,
+    jobSeconds = 120,
     maxDelayed = 50,
     maxVisitors = 10_000,
     onEvent = () => {},
@@ -54,14 +87,22 @@ function botquest(options = {}) {
   if (typeof secret !== 'string' || secret.length < 16) {
     throw new Error('botquest: secret must be at least 16 characters');
   }
+  if (!/^\/[\w/-]+$/.test(linkPath)) throw new Error('botquest: linkPath must be a simple path');
+  if (!/^[\w-]+$/.test(formField)) throw new Error('botquest: formField must be a simple name');
+  if (rawStore && !options.secret) throw new Error('botquest: a store needs the same secret on every server');
 
   const traps = buildTraps(trapOptions);
   const keys = createKeys(secret);
-  const quest = createQuest(keys);
+  const quest = createQuest(keys, { decoys, jobSeconds });
+  const store = rawStore && safeStore(rawStore, onError);
+  const crawler = createCrawlerCheck(new Recent(1000), resolver);
+  const linkBase = normalize(linkPath);
   const visitors = new Recent(maxVisitors);
+  const networks = new Recent(maxVisitors);
   const bots = new Recent(1000);
-  const totals = { requests: 0, trapHits: 0, quested: 0, limited: 0 };
+  const totals = { requests: 0, trapHits: 0, formHits: 0, quested: 0, limited: 0 };
   const trapCounts = {};
+  const reasons = {};
   const conflicts = new Set();
   let delayed = 0;
 
@@ -69,23 +110,51 @@ function botquest(options = {}) {
     try { onEvent(event); } catch (err) { onError(err); }
   }
 
-  function addWeak(visitor, points, now) {
+  const newCounter = () => ({ windowAt: Date.now(), count: 0 });
+  function count(counter, now, weight) {
+    if (now - counter.windowAt >= MINUTE) { counter.windowAt = now; counter.count = 0; counter.busy = false; }
+    counter.count += weight;
+  }
+
+  const visitorFor = (id) => visitors.touch(id, () => ({
+    ...newCounter(), flaggedUntil: 0, weak: 0, weakAt: Date.now(), missing: null, missingAt: 0, probes: 0, checkedAt: 0,
+  }));
+  const networkFor = (ip) => networks.touch(network(ip), () => ({ ...newCounter(), caught: 0, caughtAt: 0 }));
+
+  function weakScore(visitor, now, points = 0) {
     const minutes = (now - visitor.weakAt) / MINUTE;
     visitor.weak = Math.max(0, visitor.weak - minutes * 10) + points;
     visitor.weakAt = now;
+    return visitor.weak;
   }
 
-  function track(world, level, req, now) {
+  function flag(req, id, visitor, reason, now) {
+    const isNew = visitor.flaggedUntil <= now;
+    visitor.flaggedUntil = now + flagMinutes * MINUTE;
+    if (!isNew) return;
+    const ip = clientIp(req);
+    const origin = networkFor(ip);
+    if (now - origin.caughtAt > flagMinutes * MINUTE) origin.caught = 0;
+    origin.caught += 1;
+    origin.caughtAt = now;
+    const kind = reason.split(' /')[0];
+    reasons[kind] = (reasons[kind] || 0) + 1;
+    if (store) store.set(keys.tag('visitor', id), visitor.flaggedUntil, Math.ceil(flagMinutes * 60));
+    emit({ type: 'caught', bot: keys.world(id), reason, mode, ip });
+  }
+
+  function track(req, world, level, now) {
     const bot = bots.touch(world, () => ({
       level: 0, requests: 0, wastedMs: 0, last: now,
       userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
     }));
     if (now - bot.last < IDLE_GAP) bot.wastedMs += now - bot.last;
     bot.last = now;
+    bot.ip = clientIp(req);
     bot.requests += 1;
     if (level > bot.level) {
       bot.level = level;
-      emit({ type: 'level', bot: world, level });
+      emit({ type: 'level', bot: world, level, ip: bot.ip });
     }
   }
 
@@ -107,95 +176,194 @@ function botquest(options = {}) {
     res.once('close', () => { clearTimeout(timer); release(); });
   }
 
+  const linkTag = (id) => keys.tag('link', id);
+
+  function findTrap(path, id) {
+    if (path === linkBase || path.startsWith(`${linkBase}/`)) {
+      return { name: linkBase, ownLink: path === `${linkBase}/${linkTag(id)}` };
+    }
+    return matchTrap(traps, path);
+  }
+
   /** Records the request and decides: undefined (pass), "limit" or a quest reply. */
-  function inspect(req, res) {
-    if (allow(req)) return undefined;
+  function inspect(req, res, id, crawlerIs) {
+    if (crawlerIs === true) return undefined;
     const now = Date.now();
     const url = req.originalUrl || req.url;
     const [path, search = ''] = url.split(/\?(.*)/s);
+    const clean = normalize(path);
     totals.requests += 1;
 
-    const id = String(visitorKey(req));
-    const visitor = visitors.touch(id, () => ({
-      flaggedUntil: 0, weak: 0, weakAt: now, windowAt: now, count: 0,
-    }));
-    if (now - visitor.windowAt >= MINUTE) { visitor.windowAt = now; visitor.count = 0; }
-    visitor.count += 1;
+    const visitor = visitorFor(id);
+    const origin = networkFor(clientIp(req));
+    const dest = req.headers['sec-fetch-dest'];
+    const weight = dest && dest !== 'document' && dest !== 'empty' ? ASSET_WEIGHT : 1;
+    count(visitor, now, weight);
+    count(origin, now, weight);
 
     // Strong evidence: a trap, or a key that only exists in the fake world.
-    const trap = matchTrap(traps, path);
+    const trap = findTrap(clean, id);
     const fakeKey = keys.find(`${req.headers['x-api-key'] || ''} ${req.headers.authorization || ''} ${search}`);
     if (trap) {
       totals.trapHits += 1;
-      trapCounts[trap.path] = (trapCounts[trap.path] || 0) + 1;
+      trapCounts[trap.name] = (trapCounts[trap.name] || 0) + 1;
     }
-    if ((trap || fakeKey) && deliberate(req)) {
-      if (visitor.flaggedUntil <= now) {
-        emit({ type: 'caught', bot: keys.world(id), reason: trap ? `trap ${trap.path}` : 'fake key', mode });
-      }
-      visitor.flaggedUntil = now + flagMinutes * MINUTE;
+    const meant = deliberate(req, Boolean(trap?.ownLink));
+    if ((trap || fakeKey) && meant) {
+      flag(req, id, visitor, trap ? `trap ${trap.name}` : 'fake key', now);
     }
 
     // Weak evidence: only ever leads to rate limiting.
-    if (looksLikeAttack(url)) addWeak(visitor, 25, now);
-    if (visitor.count === busyLimit + 1) addWeak(visitor, SUSPICIOUS, now);
+    if (looksLikeAttack(url)) weakScore(visitor, now, 25);
+    if (crawlerIs === false) weakScore(visitor, now, PENALTY); // pretends to be a search engine
+    if (visitor.count > busyLimit && !visitor.busy) {
+      visitor.busy = true;
+      weakScore(visitor, now, PENALTY);
+    }
 
     const flagged = visitor.flaggedUntil > now;
     if (flagged || trap) {
       totals.quested += 1;
       if (mode === 'log') {
-        if (trap) res.once('finish', () => { if (res.statusCode < 400) conflicts.add(trap.path); });
+        if (trap) res.once('finish', () => { if (res.statusCode < 400) conflicts.add(trap.name); });
         return undefined;
       }
       const world = fakeKey ? fakeKey.world : keys.world(id);
-      if (flagged) track(world, fakeKey ? fakeKey.level : 0, req, now);
+      if (flagged) track(req, world, fakeKey ? fakeKey.level : 0, now);
       return quest({ path, query: new URLSearchParams(search), world, key: fakeKey });
     }
 
-    addWeak(visitor, 0, now);
-    if (visitor.weak >= SUSPICIOUS && visitor.count > suspiciousLimit) {
+    // Several caught identities on one IP: probably one bot changing its user agent.
+    const badNetwork = origin.caught >= BAD_NETWORK && now - origin.caughtAt < flagMinutes * MINUTE;
+    if ((weakScore(visitor, now) >= SUSPICIOUS && visitor.count > suspiciousLimit) ||
+        (badNetwork && origin.count > networkLimit)) {
       totals.limited += 1;
       if (mode === 'protect') return 'limit';
     }
+
     // Many failed logins or missing pages look like scanning.
     res.once('finish', () => {
-      if ([401, 403, 404].includes(res.statusCode)) addWeak(visitor, 5, Date.now());
+      const status = res.statusCode;
+      if (status === 401 || status === 403) weakScore(visitor, Date.now(), 5);
+      // A broken image on a page is not the visitor's doing, and repeats prove nothing.
+      if (status !== 404 || !meant) return;
+      if (!visitor.missing || now - visitor.missingAt > SCAN_WINDOW) {
+        visitor.missing = new Set();
+        visitor.missingAt = now;
+        visitor.probes = 0;
+      }
+      const name = clean.slice(0, 200);
+      if (visitor.missing.has(name) || visitor.missing.size >= MAX_MISSING) return;
+      visitor.missing.add(name);
+      weakScore(visitor, Date.now(), 2);
+      if (looksLikeProbe(clean)) visitor.probes += 1;
+      if (visitor.probes >= SCAN_SIZE) {
+        visitor.missing = null;
+        flag(req, id, visitor, 'scan', now);
+      }
     });
     return undefined;
   }
 
+  /** Slow checks (DNS and the shared store). Returns nothing when no waiting is needed. */
+  function prepare(req, id) {
+    const engine = searchEngines
+      ? crawler(clientIp(req).replace(/^::ffff:/i, ''), req.headers['user-agent'] || '')
+      : undefined;
+    const waits = [];
+    if (engine instanceof Promise) waits.push(engine);
+    if (store) {
+      const now = Date.now();
+      const visitor = visitorFor(id);
+      if (visitor.flaggedUntil <= now && now - visitor.checkedAt > STORE_CHECK) {
+        visitor.checkedAt = now;
+        waits.push(store.get(keys.tag('visitor', id)).then((until) => {
+          if (Number(until) > Date.now()) visitor.flaggedUntil = Number(until);
+        }));
+      }
+    }
+    return waits.length
+      ? Promise.all(waits).then(([first]) => (engine instanceof Promise ? first : engine))
+      : { engine };
+  }
+
   function middleware(req, res, next) {
-    let action;
+    let id;
+    const decide = (engine) => {
+      let action;
+      try {
+        action = inspect(req, res, id, engine);
+      } catch (err) {
+        onError(err); // never break the host app
+        return next();
+      }
+      if (!action) return next();
+      if (action === 'limit') {
+        res.statusCode = 429;
+        res.setHeader('Retry-After', '60');
+        return res.end('Too Many Requests');
+      }
+      return send(req, res, action);
+    };
+
+    let ready;
+    let allowed = false;
     try {
-      action = inspect(req, res);
+      allowed = allow(req);
+      id = String(visitorKey(req));
+      if (!allowed) ready = prepare(req, id);
     } catch (err) {
-      onError(err); // never break the host app
+      onError(err);
       return next();
     }
-    if (!action) return next();
-    if (action === 'limit') {
-      res.statusCode = 429;
-      res.setHeader('Retry-After', '60');
-      return res.end('Too Many Requests');
-    }
-    return send(req, res, action);
+    if (allowed) return next();
+    if (!(ready instanceof Promise)) return decide(ready.engine);
+    ready.catch((err) => { onError(err); }).then(decide);
   }
 
   middleware.stats = () => ({
     mode,
     ...totals,
+    reasons: { ...reasons },
     traps: { ...trapCounts },
     conflicts: [...conflicts],
     scoreboard: [...bots]
-      .map(([id, b]) => ({ id, level: b.level, wastedMs: b.wastedMs, requests: b.requests, userAgent: b.userAgent }))
+      .map(([id, { level, wastedMs, requests, ip, userAgent }]) => ({ id, level, wastedMs, requests, ip, userAgent }))
       .sort((a, b) => b.level - a.level || b.wastedMs - a.wastedMs)
       .slice(0, 50),
   });
   middleware.report = (opts) => createReport(middleware.stats, opts);
+
   /** Lines to add to robots.txt so well-behaved crawlers stay out of the traps. */
-  middleware.robots = () => `User-agent: *\n${traps.map((t) => `Disallow: ${t.path}`).join('\n')}\n`;
+  middleware.robots = () =>
+    `User-agent: *\n${[linkBase, ...traps.map((t) => t.name)].map((p) => `Disallow: ${p}`).join('\n')}\n`;
+
+  /** A link people cannot see. Signed for this visitor, so copying it cannot get others caught. */
+  middleware.link = (req) =>
+    `<a href="${linkBase}/${linkTag(String(visitorKey(req)))}" rel="nofollow" aria-hidden="true" tabindex="-1" hidden>Archive</a>`;
+
+  /** A form field people cannot see. Bots that fill in everything give themselves away. */
+  middleware.field = () =>
+    '<div aria-hidden="true" style="position:absolute;left:-9999px"><label>Leave this empty ' +
+    `<input name="${formField}" tabindex="-1" autocomplete="off"></label></div>`;
+
+  /** Put after your body parser on form routes. In protect mode the bot gets a fake success. */
+  middleware.checkForm = () => function botquestForm(req, res, next) {
+    try {
+      const value = req.body?.[formField];
+      if (!value || allow(req)) return next();
+      totals.formHits += 1;
+      weakScore(visitorFor(String(visitorKey(req))), Date.now(), PENALTY);
+      emit({ type: 'form', bot: keys.world(String(visitorKey(req))), mode, ip: clientIp(req) });
+    } catch (err) {
+      onError(err);
+      return next();
+    }
+    if (mode === 'log') return next();
+    return send(req, res, { status: 200, type: 'application/json', body: '{"ok":true}' });
+  };
 
   return middleware;
 }
 
-module.exports = { botquest };
+module.exports = { botquest, redisStore };

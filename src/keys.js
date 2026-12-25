@@ -15,6 +15,8 @@ function createKeys(secret) {
   };
 
   return {
+    tag: (label, value) => hmac(label, String(value)).toString('hex', 0, 12),
+
     world: (visitorKey) => hmac('world', visitorKey).toString('hex', 0, 4),
 
     issue(world, level) {

@@ -8,7 +8,7 @@ for (const name of ['express', 'express4']) {
 
   async function start(t, options, setup = () => {}) {
     const app = express();
-    const guard = botquest({ delayMs: 0, ...options });
+    const guard = botquest({ delayMs: 0, jobSeconds: 0, ...options });
     app.use(guard);
     setup(app, guard);
     app.get('/api/users', (req, res) => res.json({ real: true }));
@@ -51,16 +51,23 @@ for (const name of ['express', 'express4']) {
       const as = () => ({ 'user-agent': `bot-${Math.random()}`, 'x-api-key': key });
       const admin = await (await get(url, as())).json();
       assert.equal((await get(admin.services.backup.url, as())).status, 403);
-      const parts = [];
-      for (let next = admin.services.logs; next;) {
-        const page = await (await get(next, as())).json();
-        for (const line of page.lines) {
-          const m = /segment (\d)\/4 "(.+)"/.exec(line);
-          if (m) parts[m[1] - 1] = m[2];
+      if (admin.services.exports) {
+        const { job } = await (await get(admin.services.exports, as())).json();
+        const done = await (await get(job, as())).json();
+        assert.equal(done.state, 'done');
+        key = done.backup_token;
+      } else {
+        const parts = [];
+        for (let next = admin.services.logs; next;) {
+          const page = await (await get(next, as())).json();
+          for (const line of page.lines) {
+            const m = /segment (\d)\/4 "(.+)"/.exec(line);
+            if (m) parts[m[1] - 1] = m[2];
+          }
+          next = page.next;
         }
-        next = page.next;
+        key = parts.join('');
       }
-      key = parts.join('');
       const backup = await get(admin.services.backup.url, as());
       assert.equal(backup.status, 200);
       url = (await backup.json()).replica.admin;
@@ -80,6 +87,8 @@ for (const name of ['express', 'express4']) {
   test(`${name}: another site cannot get a visitor flagged`, async (t) => {
     const { get } = await start(t, { mode: 'protect' });
     await get('/.env', { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' });
+    // someone posted a trap link on this site and a visitor clicked it
+    await get('/.env', { 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'document' });
     assert.deepEqual(await (await get('/api/users')).json(), { real: true });
   });
 
