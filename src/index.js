@@ -69,6 +69,7 @@ function botquest(options = {}) {
     allow = () => false,
     ip: clientIp = (req) => req.ip || req.socket.remoteAddress || '',
     key: visitorKey = (req) => `${network(clientIp(req))}|${req.headers['user-agent'] || ''}`,
+    open = ['/robots.txt', '/favicon.ico', '/sitemap.xml'],
     linkPath = '/internal-archive',
     formField = 'contact_url',
     flagMinutes = 60,
@@ -93,10 +94,11 @@ function botquest(options = {}) {
 
   const traps = buildTraps(trapOptions);
   const keys = createKeys(secret);
-  const quest = createQuest(keys, { decoys, jobSeconds });
   const store = rawStore && safeStore(rawStore, onError);
   const crawler = createCrawlerCheck(new Recent(1000), resolver);
   const linkBase = normalize(linkPath);
+  const quest = createQuest(keys, { decoys, jobSeconds, linkBase });
+  const openPaths = new Set(open.map(normalize));
   const visitors = new Recent(maxVisitors);
   const networks = new Recent(maxVisitors);
   const bots = new Recent(1000);
@@ -164,6 +166,7 @@ function botquest(options = {}) {
       res.statusCode = reply.status;
       res.setHeader('Content-Type', `${reply.type}; charset=utf-8`);
       res.setHeader('Cache-Control', 'no-store');
+      for (const [name, value] of Object.entries(reply.headers || {})) res.setHeader(name, value);
       res.setHeader('Content-Length', Buffer.byteLength(reply.body));
       res.end(req.method === 'HEAD' ? undefined : reply.body);
     };
@@ -229,8 +232,13 @@ function botquest(options = {}) {
         return undefined;
       }
       const world = fakeKey ? fakeKey.world : keys.world(id);
+      // Harmless public pages stay real, so the bot does not notice a sudden change.
+      if (!trap && openPaths.has(clean) && ['GET', 'HEAD'].includes(req.method)) return undefined;
       if (flagged) track(req, world, fakeKey ? fakeKey.level : 0, now);
-      return quest({ path, query: new URLSearchParams(search), world, key: fakeKey });
+      const query = new URLSearchParams(search);
+      const sentKey = Boolean(req.headers['x-api-key'] || req.headers.authorization) ||
+        [...query.keys()].some((k) => /key|token/i.test(k));
+      return quest({ method: req.method, path, query, world, key: fakeKey, sentKey, trapped: Boolean(trap) });
     }
 
     // Several caught identities on one IP: probably one bot changing its user agent.

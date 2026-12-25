@@ -143,6 +143,63 @@ test('decoys return your own fake data for caught bots', async (t) => {
   assert.deepEqual(await (await get('/api/orders/7')).json(), a);
 });
 
+test('the fake world behaves like an ordinary API', async (t) => {
+  const { get } = await start(t, { open: ['/', '/robots.txt'] }, (app, guard) => {
+    app.get('/', (q, r) => r.send('real home'));
+    app.get('/robots.txt', (q, r) => r.type('text').send(guard.robots()));
+  });
+  await get('/.env');
+  assert.equal(await (await get('/')).text(), 'real home');
+  assert.match(await (await get('/robots.txt')).text(), /^User-agent/);
+  assert.equal((await get('/', {}, { method: 'POST', headers: { 'user-agent': 'person', 'x-forwarded-for': '192.0.2.1' } })).status, 403);
+
+  const missing = await get('/xyz/<b>secret');
+  assert.equal(missing.status, 404);
+  assert.match(await missing.text(), /Cannot GET \/xyz\/&?/);
+  assert.equal((await get('/api/orders/abc')).status, 400);
+  const login = { method: 'POST', headers: { 'user-agent': 'person', 'x-forwarded-for': '192.0.2.1' } };
+  assert.equal((await get('/api/login', {}, login)).status, 401);
+
+  const list = await (await get('/api/orders')).json();
+  assert.ok(list.pages >= 40);
+  assert.deepEqual((await (await get(`/api/orders?page=${list.pages + 1}`)).json()).data, []);
+  for (const order of list.data) {
+    assert.deepEqual(await (await get(`/api/orders/${order.id}`)).json(), order, 'lists and records agree');
+  }
+  assert.equal((await get(`/api/orders/${list.pages * 10 + 1}`)).status, 404);
+
+  assert.equal((await (await get('/internal/admin')).json()).error, 'missing_key');
+  assert.equal((await (await get('/internal/admin', { 'x-api-key': 'itk_abc' })).json()).error, 'invalid_key');
+  const key = /INTERNAL_API_KEY=(\S+)/.exec(await (await get('/.env')).text())[1];
+  assert.equal(key.length, 28);
+  assert.equal((await get('/internal/admin', { 'x-api-key': key })).status, 200);
+});
+
+test('the archive keeps crawlers busy and leads agents to the quest', async (t) => {
+  const { get } = await start(t, {}, (app, guard) => app.get('/', (q, r) => r.send(guard.link(q))));
+  const queue = ['/'];
+  const seen = new Set();
+  while (queue.length && seen.size < 400) {
+    const url = queue.shift();
+    const res = await get(url);
+    assert.equal(res.status, 200, url);
+    for (const [, href] of (await res.text()).matchAll(/href="([^"]+)"/g)) {
+      if (!seen.has(href)) { seen.add(href); queue.push(href); }
+    }
+  }
+  assert.ok(seen.size >= 400);
+  const notes = [...seen].find((u) => u.endsWith('deploy-notes.txt'));
+  assert.match(await (await get(notes)).text(), /\/internal\/admin/);
+});
+
+test('a key only works for its own region', async (t) => {
+  const { get } = await start(t);
+  const key = /INTERNAL_API_KEY=(\S+)/.exec(await (await get('/.env')).text())[1];
+  const as = { 'x-api-key': key };
+  assert.equal((await (await get('/internal/admin?region=other', as)).json()).error, 'wrong_region');
+  assert.equal((await (await get('/internal/jobs/new', as)).json()).error, 'exports_disabled');
+});
+
 test('export jobs take time and cannot be forged', async (t) => {
   const { get } = await start(t, { jobSeconds: 2, secret: 'a-secret-for-this-test' });
   await get('/.env');
@@ -218,7 +275,7 @@ test('random garbage never crashes the server or causes a 5xx', async (t) => {
   const internal = [];
   const { port, isReal, guard } = await start(t, { onError: (e) => internal.push(e.stack) });
   const dropped = {};
-  const pieces = ['/.env', '%', '%00', '%2e', '..', '\\', '?', '&', '=', '//', 'x'.repeat(3000), 'itk_', 'a'.repeat(44),
+  const pieces = ['/.env', '%', '%00', '%2e', '..', '\\', '?', '&', '=', '//', 'x'.repeat(3000), 'itk_', 'a'.repeat(24),
     '/internal/', 'jobs/', 'logs/', 'backup/', 'page=-1', 'page=1e99', 'page=NaN', '__proto__', 'constructor', '[', '%F0%9F%98%80'];
   let seed = 7;
   const pick = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };

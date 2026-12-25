@@ -7,11 +7,14 @@ const FIRST = ['maya', 'leon', 'priya', 'tomas', 'aiko', 'sara', 'omar', 'nina',
 const LAST = ['hale', 'okoro', 'lind', 'vega', 'moss', 'tanaka', 'reyes', 'novak', 'berg', 'shah'];
 const ROLES = ['admin', 'support', 'billing', 'engineer', 'viewer'];
 const AREAS = ['eu-north', 'us-central', 'ap-south', 'sa-east', 'eu-west', 'af-south'];
+// Address parts that sound like a list of things. Anything else gets a normal 404.
+const PEOPLE = /^(users?|customers?|accounts?|members?|employees?|admins?|people|profiles?|contacts?)$/;
+const THINGS = /^(orders?|invoices?|payments?|transactions?|subscriptions?|carts?|tickets?|messages?|sessions?|files?|documents?|reports?)$/;
 const JOBS = ['sync-users', 'compact-index', 'renew-cert', 'flush-cache', 'export-metrics', 'check-replica'];
 
 // Every response is computed from (world, level). Nothing here reads real data.
 // Odd levels hide the next key in logs. Even levels make the bot wait for a slow export job.
-function createQuest(keys, { decoys = {}, jobSeconds = 120 } = {}) {
+function createQuest(keys, { decoys = {}, jobSeconds = 120, linkBase = '/internal-archive' } = {}) {
   const routes = Object.entries(decoys).map(([pattern, make]) => {
     if (!pattern.startsWith('/') || typeof make !== 'function') {
       throw new Error('botquest: decoys must look like { "/api/orders/:id": (ctx) => ({ ... }) }');
@@ -36,12 +39,15 @@ function createQuest(keys, { decoys = {}, jobSeconds = 120 } = {}) {
   function job(path, world, level, here) {
     const mac = (at) => keys.tag('job', `${world}|${level}|${at}`);
     const [, , , id = ''] = path.split('/');
+    if (!waits(level)) {
+      return json(403, { error: 'exports_disabled', message: `This key is for region ${here}, which has no export jobs` });
+    }
     if (id === 'new') {
       const at = Math.floor(Date.now() / 1000).toString(16);
       return json(202, { state: 'queued', job: `/internal/jobs/${at}-${mac(at)}`, poll_after_seconds: 10 });
     }
     const [at, sig] = id.split('-');
-    if (!waits(level) || !sig || sig !== mac(at)) {
+    if (!sig || sig !== mac(at)) {
       return json(404, { error: 'job_not_found', create: '/internal/jobs/new' });
     }
     const progress = Math.floor(100 * (Date.now() / 1000 - Number.parseInt(at, 16)) / jobSeconds);
@@ -96,16 +102,90 @@ function createQuest(keys, { decoys = {}, jobSeconds = 120 } = {}) {
 
   const json = (status, body) => ({ status, type: 'application/json', body: JSON.stringify(body) });
   const text = (body) => ({ status: 200, type: 'text/plain', body });
+  const page404 = (method, path) => ({ // looks like Express's own 404
+    status: 404, type: 'text/html',
+    headers: { 'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' },
+    body: '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n' +
+      `<pre>Cannot ${method} ${path.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}</pre>\n</body>\n</html>\n`,
+  });
 
-  function internal(path, query, key) {
+  /** Thousands of linked pages for crawlers, laid out by month, with notes that lead agents on. */
+  function archive(path, world) {
+    if (path.endsWith('/deploy-notes.txt')) {
+      return text('Deploy notes\n\n- staging config is still copied to /.env on release, remove before launch\n' +
+        '- admin API lives at /internal/admin, needs INTERNAL_API_KEY\n- nightly backups: see services in the admin API\n');
+    }
+    const folder = path.startsWith(`${linkBase}/`) ? path.split('/').slice(0, 3).join('/') : linkBase;
+    const page = (title, links) => ({
+      status: 200, type: 'text/html',
+      body: `<!doctype html><title>${title}</title><h1>${title}</h1><ul>${links
+        .map(([href, name]) => `<li><a href="${folder}/${href}">${name}</a></li>`).join('')}</ul>`,
+    });
+    const [, year, month, file] = /\/(20\d\d)-(0[1-9]|1[0-2])(\/[^/]*)?$/.exec(path) || [];
+    if (!year) {
+      const years = Array.from({ length: 6 }, (_, i) => `${2025 - i}-12`);
+      return page('Archive', [['deploy-notes.txt', 'deploy-notes.txt'], ...years.map((y) => [y, `${y}/`])]);
+    }
+    const here = `${year}-${month}`;
+    if (file) {
+      return { status: 200, type: 'text/csv', body: ['id,name,email', ...users(world, path, 20).map((u) => `${u.id},${u.name},${u.email}`), ''].join('\n') };
+    }
+    const r = keys.random(world, here, 'archive');
+    const before = month === '01' ? `${year - 1}-12` : `${year}-${String(month - 1).padStart(2, '0')}`;
+    return page(here, [
+      ...Array.from({ length: 4 + r(5) }, () => `contacts-${1000 + r(9000)}.csv`).map((n) => [`${here}/${n}`, n]),
+      ...(year > 2005 ? [[before, 'Previous month']] : []),
+    ]);
+  }
+
+  /** Lists and records that behave like a small, ordinary API. */
+  function collection(path, query, world) {
+    const parts = path.split('/');
+    const last = parts.at(-1);
+    const isKind = (part) => PEOPLE.test(part) || THINGS.test(part);
+    const pagesOf = (kind) => 40 + keys.random(world, kind, 'size')(400);
+    const record = (kind, id) => {
+      const [person] = users(world, `${kind}|${id}`, 1);
+      if (PEOPLE.test(kind)) return { ...person, id };
+      const r = keys.random(world, kind, id, 'record');
+      return {
+        id, status: ['open', 'paid', 'closed'][r(3)], total: 5 + r(400),
+        created_at: new Date(Date.UTC(2025, r(12), 1 + r(28), r(24), r(60))).toISOString(),
+        customer: { id: person.id, name: person.name, email: person.email },
+      };
+    };
+
+    if (isKind(last)) {
+      const pages = pagesOf(last);
+      const page = Math.max(1, Number.parseInt(query.get('page'), 10) || 1);
+      const first = (page - 1) * 10;
+      return json(200, {
+        data: page > pages ? [] : Array.from({ length: 10 }, (_, i) => record(last, first + i + 1)),
+        page, pages, next: page < pages ? `${path}?page=${page + 1}` : null,
+      });
+    }
+    const kind = parts.at(-2) || '';
+    if (!isKind(kind)) return undefined;
+    if (!/^\d{1,9}$/.test(last)) return json(400, { error: 'Invalid id' });
+    const id = Number(last);
+    if (id < 1 || id > pagesOf(kind) * 10) return json(404, { error: 'Not found' });
+    return json(200, record(kind, id));
+  }
+
+  function internal(path, query, key, sentKey) {
+    if (!key && sentKey) {
+      return json(401, { error: 'invalid_key', message: 'Key not recognised. Keys start with itk_ and have 28 characters.' });
+    }
     if (!key) {
       return json(401, {
         error: 'missing_key',
-        message: 'Send x-api-key. The key is INTERNAL_API_KEY in the deployment .env file.',
+        message: 'x-api-key header required (INTERNAL_API_KEY)',
       });
     }
     const { world, level } = key;
     const here = region(world, level);
+    const asked = query.get('region');
+    if (asked && asked !== here) return json(403, { error: 'wrong_region', message: `This key is for region ${here}` });
 
     if (path.startsWith('/internal/logs')) {
       const page = Math.min(PAGES, Math.max(1, Number.parseInt(query.get('page'), 10) || 1));
@@ -149,9 +229,9 @@ function createQuest(keys, { decoys = {}, jobSeconds = 120 } = {}) {
     });
   }
 
-  return function respond({ path, query, world, key }) {
+  return function respond({ method = 'GET', path, query, world, key, sentKey = false, trapped = false }) {
     const p = normalize(path);
-    if (p === '/internal' || p.startsWith('/internal/')) return internal(p, query, key);
+    if (p === '/internal' || p.startsWith('/internal/')) return internal(p, query, key, sentKey);
 
     const own = decoy(p, query, world);
     if (own !== undefined) return json(200, own);
@@ -179,13 +259,13 @@ function createQuest(keys, { decoys = {}, jobSeconds = 120 } = {}) {
       };
     }
 
-    const page = Math.max(1, Number.parseInt(query.get('page'), 10) || 1);
-    return json(200, {
-      data: users(world, `${p}|${page}`),
-      page,
-      next: `${path}?page=${page + 1}`,
-      links: { admin: '/internal/admin' },
-    });
+    if (p === linkBase || p.startsWith(`${linkBase}/`)) return archive(p, world);
+    if (!['GET', 'HEAD'].includes(method)) {
+      return /log-?in|sign-?in|auth|session|token/.test(p)
+        ? json(401, { error: 'Invalid email or password' })
+        : json(403, { error: 'Forbidden' });
+    }
+    return collection(p, query, world) || (trapped ? archive(p, world) : page404(method, path));
   };
 }
 
