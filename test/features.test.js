@@ -264,6 +264,16 @@ test('webhook formats for Slack and Discord and refuses plain http', async () =>
   await assert.rejects(webhook('https://a.example', { fetch: async () => ({ ok: false, status: 500 }) })('x'));
 });
 
+test('only the owner can read the history file', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'botquest-'));
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const file = path.join(dir, 'data', 'report.json');
+  const { get, guard } = await start(t, { secret, history: fileHistory(file) });
+  await get('/.env');
+  await guard.flush();
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
 test('history survives a restart, and old IPs are removed', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'botquest-'));
   t.after(() => fs.rmSync(dir, { recursive: true }));
@@ -271,7 +281,6 @@ test('history survives a restart, and old IPs are removed', async (t) => {
   const one = await start(t, { secret, history: fileHistory(file) });
   await one.get('/.env');
   await one.guard.flush();
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 
   const two = await start(t, { secret, history: fileHistory(file) });
   assert.equal(two.guard.stats().trapHits, 1);

@@ -2,7 +2,7 @@
 const { MARK } = require('./marks');
 
 const MOUNT = Symbol.for('botquest.mount');
-const LOGIN = /log-?in|sign-?in|authenticate|\/token$/i;
+const LOGIN = /log-?in|sign-?in|authenticate|(?:\/token$)/i;
 const SENSITIVE = /(^|\/)(admin|debug|internal|metrics|private|backup|config)(\/|$)/i;
 const shape = (path) => path.replace(/:\w+/g, ':id').replace(/\/$/, '').toLowerCase();
 
